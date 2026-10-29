@@ -87,21 +87,42 @@ export function createSqliteGate(native, options = {}) {
     function take(owner) {
         holder = owner;
         stats.leases++;
-        leaseTimer = setTimer(async () => {
+        leaseTimer = setTimer(() => {
             leaseTimer = null;
-            if (holder !== owner) {
-                return;
-            }
-            stats.forcedRollbacks++;
-            log(`Transaction held by ${owner} for ${leaseTimeoutMs} ms; rolling it back`);
-            try {
-                await native.ExecuteNonQuery('ROLLBACK', null);
-            } catch (err) {
-                log('Forced rollback failed', err);
-            }
-            release();
+            abandon(owner, `for ${leaseTimeoutMs} ms`).catch(() => {});
         }, leaseTimeoutMs);
         leaseTimer?.unref?.();
+    }
+
+    /**
+     * Roll back and release `owner`'s lease, if it holds one.
+     *
+     * Released only if it still holds it once the rollback is done: its own
+     * COMMIT may land meanwhile, and a waiter may already have taken the
+     * lease, which must not be dropped from under it.
+     *
+     * @param {string} owner
+     * @param {string} why
+     * @returns {Promise<void>}
+     */
+    async function abandon(owner, why) {
+        if (holder !== owner) {
+            return;
+        }
+        if (leaseTimer) {
+            clearTimer(leaseTimer);
+            leaseTimer = null;
+        }
+        stats.forcedRollbacks++;
+        log(`Transaction held by ${owner} ${why}; rolling it back`);
+        try {
+            await native.ExecuteNonQuery('ROLLBACK', null);
+        } catch (err) {
+            log('Forced rollback failed', err);
+        }
+        if (holder === owner) {
+            release();
+        }
     }
 
     /**
@@ -173,6 +194,20 @@ export function createSqliteGate(native, options = {}) {
         /** @returns {string | null} */
         get holder() {
             return holder;
+        },
+
+        /**
+         * The owner went away (a client whose link closed, or one that came
+         * back on a new link): its transaction can never be finished, so it
+         * is rolled back now rather than holding everyone else up until the
+         * lease times out. A client back within that time used to carry on
+         * inside it, and the timeout then rolled back its new writes too.
+         *
+         * @param {string} owner
+         * @returns {Promise<void>}
+         */
+        abandon(owner) {
+            return abandon(owner, 'whose link closed');
         },
 
         stats,

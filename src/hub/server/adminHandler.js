@@ -71,6 +71,9 @@ export class HubAdminError extends Error {
  * @property {((reason: string) => void) | null} [requestRestart] - null when the
  *   process cannot be restarted; imports are then applied on the next manual start
  * @property {(message: string, detail?: any) => void} [log]
+ * @property {{ inspect: () => Promise<object>, copyTo: (destPath: string) => Promise<void> } | null} [liveDatabase]
+ *   - the running Hub's database, through the Hub's own connection. Without it the file is opened
+ *   with `node:sqlite`, which is only safe when nothing in this process has it open.
  */
 
 /**
@@ -85,7 +88,8 @@ export function createAdminHandler(options) {
         expectedSchemaVersion,
         getStatus = () => ({}),
         requestRestart = null,
-        log = () => {}
+        log = () => {},
+        liveDatabase = null
     } = options;
 
     /** @type {{ id: string, fd: number, path: string, bytes: number, sha256: string, received: number, hash: import('node:crypto').Hash, manifest: object, touchedAt: number } | null} */
@@ -161,7 +165,7 @@ export function createAdminHandler(options) {
         let database = null;
         if (existsSync(databasePath)) {
             try {
-                database = await inspectDatabase(databasePath);
+                database = liveDatabase ? await liveDatabase.inspect() : await inspectDatabase(databasePath);
             } catch (err) {
                 database = { bytes: statSync(databasePath).size, error: err.message };
             }
@@ -342,7 +346,11 @@ export function createAdminHandler(options) {
         const files = new Map();
 
         const databaseCopy = join(dir, DATABASE_FILE);
-        await snapshotDatabase(databasePath, databaseCopy);
+        if (liveDatabase) {
+            await liveDatabase.copyTo(databaseCopy);
+        } else {
+            await snapshotDatabase(databasePath, databaseCopy);
+        }
         files.set(DATABASE_FILE, databaseCopy);
 
         const extras = [];

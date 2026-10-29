@@ -46,6 +46,9 @@ describe('pipeline token fetch', () => {
         await vi.advanceTimersByTimeAsync(5000);
         expect(request).toHaveBeenCalledTimes(2);
 
+        // Backing off: twice as long the second time.
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(request).toHaveBeenCalledTimes(2);
         await vi.advanceTimersByTimeAsync(5000);
         expect(request).toHaveBeenCalledTimes(3);
 

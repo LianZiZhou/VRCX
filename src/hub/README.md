@@ -280,8 +280,22 @@ including the sender. That way there is one writer and one code path. The
 uplink hooks sit in the coordinators, because on Windows the C# side calls
 `$pinia.gameLog.addGameLogEvent` directly rather than going through the update
 loop. While the link is down, what a client collects is queued (bounded) and
-sent, in order, when the link is back. Machine-only IPC — `vrcx://` links,
-custom tags — stays on the machine (`shared/ipcRouting.js`).
+sent, in order, when the link is back. What went out on a link that then died
+is kept until the Hub acknowledges it and sent again; the Hub drops what it
+already took. A client pings the Hub and treats a link it has heard nothing
+on for 30 seconds as closed. The Hub processes uplinked data, and a mirror
+the echoes, one batch at a time in arrival order
+(`shared/gameLogReplay.js`). Machine-only IPC — `vrcx://` links, custom
+tags — stays on the machine (`shared/ipcRouting.js`).
+
+**The Hub keeps the bio log.** VRChat no longer sends bios in pipeline
+updates, so upstream logs a bio change when it fetches a public profile and
+finds it differs from the copy it keeps. The Hub processes every profile a
+client fetches through it, writes the change once, and sends the row to the
+mirrors as a `feed` event; a mirror runs no diff of its own. The Hub also
+refreshes a friend's profile when the friend shows up in the pipeline and was
+last fetched more than two hours ago, a few seconds apart
+(`server/profileWatch.js`).
 
 **Game state is per client.** Whether VRChat is running is a fact about a
 machine. The Hub keeps one entry per attached client, keyed by its `clientId`,

@@ -92,3 +92,43 @@ export function injectPipelineMessage(raw) {
 export function hasPipelineObserver() {
     return observer !== null;
 }
+
+/** The first retry of a failed pipeline token fetch, and the longest gap. */
+const INIT_RETRY_MIN_MS = 5000;
+const INIT_RETRY_MAX_MS = 5 * 60 * 1000;
+/** A failure this long after the previous one starts the back-off over. */
+const INIT_RETRY_RESET_MS = 10 * 60 * 1000;
+
+let initRetryTimer = null;
+let initRetryDelay = INIT_RETRY_MIN_MS;
+let lastInitFailureAt = -Infinity;
+
+/**
+ * `services/websocket.js` calls this when fetching the pipeline token failed.
+ * One retry at a time, doubling: a fixed five-second retry started from every
+ * caller of `initWebsocket()` (the watchdog, a friend refresh, a socket
+ * close) stacked into parallel chains during an outage, each one more
+ * request every five seconds.
+ *
+ * @param {() => void} init - `initWebsocket`
+ * @param {() => boolean} stillWanted - whether a pipeline is wanted at all (signed in)
+ */
+export function retryPipelineInit(init, stillWanted) {
+    const now = Date.now();
+    if (now - lastInitFailureAt > INIT_RETRY_RESET_MS) {
+        initRetryDelay = INIT_RETRY_MIN_MS;
+    }
+    lastInitFailureAt = now;
+    if (initRetryTimer) {
+        return;
+    }
+    const delay = initRetryDelay;
+    initRetryDelay = Math.min(initRetryDelay * 2, INIT_RETRY_MAX_MS);
+    initRetryTimer = setTimeout(() => {
+        initRetryTimer = null;
+        if (stillWanted()) {
+            init();
+        }
+    }, delay);
+    initRetryTimer.unref?.();
+}

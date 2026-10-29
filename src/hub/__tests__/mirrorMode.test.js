@@ -246,7 +246,9 @@ describe('mirror mode', () => {
             globalThis.$pinia = {
                 gameLog: { addGameLogEvent: (line) => lines.push(line) },
                 vrcx: { ipcEvent: (json) => ipc.push(json) },
-                game: { isGameRunning: false, isSteamVRRunning: false }
+                game: { isGameRunning: false, isSteamVRRunning: false },
+                feed: { addFeedEntry: () => {} },
+                notification: { queueFeedNoty: () => {} }
             };
             await vi.waitFor(() => expect(lines).toEqual(['["a"]', '["b"]']));
             expect(ipc).toEqual(['{"type":"OnEvent"}']);

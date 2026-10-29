@@ -35,6 +35,21 @@ import {
 } from '../shared/secureChannel.js';
 
 const HEARTBEAT_MS = 30000;
+/**
+ * A socket that has not completed the handshake by then is dropped. Nothing
+ * else ever looked at one: a port scanner or a client stuck half-way held
+ * its socket forever, and `stop()` waited for it.
+ */
+const HANDSHAKE_TIMEOUT_MS = 15000;
+/** The largest frame accepted before the handshake: `hello` and `auth` are tiny. */
+const MAX_HANDSHAKE_FRAME_BYTES = 64 * 1024;
+/**
+ * The largest frame at all. A start-up backlog or an import chunk (4 MiB,
+ * base64) is the biggest legitimate one; ws's default is 100 MiB.
+ */
+const MAX_FRAME_BYTES = 64 * 1024 * 1024;
+/** How long `stop()` lets clients close cleanly before cutting them off. */
+const STOP_GRACE_MS = 2000;
 
 const Phase = {
     AWAITING_HELLO: 'awaiting-hello',
@@ -56,6 +71,8 @@ const Phase = {
  *   absent means every one of them is answered with an `admin-unsupported` error
  * @property {() => object} [describe] - extra fields for the `welcome` frame
  * @property {(message: string, detail?: any) => void} [log]
+ * @property {number} [heartbeatMs]
+ * @property {number} [handshakeTimeoutMs]
  */
 
 /**
@@ -73,19 +90,49 @@ export function createHubServer(options) {
         onDisconnect = () => {},
         onAdmin = null,
         describe = () => ({}),
-        log = () => {}
+        log = () => {},
+        heartbeatMs = HEARTBEAT_MS,
+        handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS
     } = options;
 
     if (!token) {
         throw new Error('A Hub token is required; refusing to listen without one.');
     }
 
-    const httpServer = tls ? createHttpsServer({ key: tls.key, cert: tls.cert }) : createHttpServer();
-    const wss = new WebSocketServer({ server: httpServer });
+    // Plain HTTP gets an answer rather than a connection left open forever.
+    const answerHttp = (request, response) => {
+        response.writeHead(426, { 'Content-Type': 'text/plain', Connection: 'close' });
+        response.end('This is a VRCX Hub; connect with a VRCX client.\n');
+    };
+    const httpServer = tls
+        ? createHttpsServer({ key: tls.key, cert: tls.cert }, answerHttp)
+        : createHttpServer(answerHttp);
+    const wss = new WebSocketServer({ server: httpServer, maxPayload: MAX_FRAME_BYTES });
 
     /** Sockets that completed the handshake. */
     const clients = new Set();
     let heartbeat = null;
+    /** clientId -> the highest uplink number taken from it */
+    const uplinksTaken = new Map();
+
+    /**
+     * The one way an attached socket leaves `clients`, so `onDisconnect` runs
+     * exactly once for it however it went: a close, an error, a channel
+     * failure, or the heartbeat giving up on it. The heartbeat used to remove
+     * it itself, and then the close handler found nothing to remove and never
+     * told the Hub, which kept a slept laptop's game "running" for good.
+     *
+     * @param {import('ws').WebSocket} socket
+     */
+    function drop(socket) {
+        if (clients.delete(socket)) {
+            try {
+                onDisconnect(socket);
+            } catch (err) {
+                log('onDisconnect handler failed', err);
+            }
+        }
+    }
 
     /**
      * @param {import('ws').WebSocket} socket
@@ -120,7 +167,7 @@ export function createHubServer(options) {
      * Step 1. Plaintext, carries only a protocol version and the client nonce.
      */
     async function handleHello(socket, raw, isBinary) {
-        if (isBinary) {
+        if (isBinary || raw.length > MAX_HANDSHAKE_FRAME_BYTES) {
             reject(socket, RejectReason.BAD_HANDSHAKE);
             return;
         }
@@ -171,7 +218,7 @@ export function createHubServer(options) {
      * that the client holds the token, so there is no secret to compare here.
      */
     async function handleAuth(socket, raw, isBinary) {
-        if (!isBinary) {
+        if (!isBinary || raw.length > MAX_HANDSHAKE_FRAME_BYTES) {
             reject(socket, RejectReason.BAD_HANDSHAKE);
             return;
         }
@@ -183,12 +230,19 @@ export function createHubServer(options) {
         }
 
         socket.phase = Phase.READY;
-        clients.add(socket);
-        log(`Client connected: ${socket.clientName} (${socket.remoteLabel})`);
+        clearTimeout(socket.handshakeTimer);
         await sendSealed(socket, {
             t: FrameType.WELCOME,
             p: { protocol: PROTOCOL_VERSION, ...describe() }
         });
+        // Attached only once welcomed, and only if it is still there: a socket
+        // that closed during the send has already been through its close
+        // handler, and attaching it now would leave a client that never leaves.
+        if (socket.readyState !== socket.OPEN) {
+            return;
+        }
+        clients.add(socket);
+        log(`Client connected: ${socket.clientName} (${socket.remoteLabel})`);
         try {
             onConnect(socket);
         } catch (err) {
@@ -225,9 +279,21 @@ export function createHubServer(options) {
                 break;
             }
 
-            case FrameType.UPLINK:
-                onUplink(frame.p?.kind, frame.p?.data, socket);
+            case FrameType.UPLINK: {
+                const number = frame.p?.u;
+                if (!Number.isSafeInteger(number)) {
+                    onUplink(frame.p?.kind, frame.p?.data, socket);
+                    break;
+                }
+                // A client re-sends what it has no acknowledgement for after a
+                // reconnect; some of it may have arrived before the link died.
+                if (number > (uplinksTaken.get(socket.clientId) ?? 0)) {
+                    uplinksTaken.set(socket.clientId, number);
+                    onUplink(frame.p?.kind, frame.p?.data, socket);
+                }
+                await sendSealed(socket, { t: FrameType.UPLINK_ACK, p: { u: number } });
                 break;
+            }
 
             case FrameType.ADMIN: {
                 try {
@@ -283,22 +349,26 @@ export function createHubServer(options) {
             } catch (err) {
                 if (err instanceof ChannelSecurityError) {
                     log(`Channel security failure from ${socket.remoteLabel}`, err.message);
-                    clients.delete(socket);
+                    drop(socket);
                     reject(socket, RejectReason.BAD_TOKEN);
                     return;
                 }
                 log('Unhandled error while processing a hub frame', err);
-                clients.delete(socket);
+                drop(socket);
                 socket.close(1011, 'internal-error');
             }
         });
 
-        // `delete` is true only for a client that completed the handshake,
-        // and only once, so the callback fires once per attached client.
-        const gone = () => {
-            if (clients.delete(socket)) {
-                onDisconnect(socket);
+        socket.handshakeTimer = setTimeout(() => {
+            if (socket.phase !== Phase.READY) {
+                socket.terminate();
             }
+        }, handshakeTimeoutMs);
+        socket.handshakeTimer.unref?.();
+
+        const gone = () => {
+            clearTimeout(socket.handshakeTimer);
+            drop(socket);
         };
         socket.on('close', gone);
         socket.on('error', gone);
@@ -312,16 +382,23 @@ export function createHubServer(options) {
                 httpServer.listen(port, host, () => {
                     httpServer.removeListener('error', reject_);
                     heartbeat = setInterval(() => {
-                        for (const socket of clients) {
-                            if (!socket.isAlive) {
+                        for (const socket of [...clients]) {
+                            try {
+                                if (!socket.isAlive) {
+                                    drop(socket);
+                                    socket.terminate();
+                                    continue;
+                                }
+                                socket.isAlive = false;
+                                socket.ping();
+                            } catch (err) {
+                                // One bad socket must not stop the heartbeat for the rest.
+                                log('Heartbeat failed for a client', err);
+                                drop(socket);
                                 socket.terminate();
-                                clients.delete(socket);
-                                continue;
                             }
-                            socket.isAlive = false;
-                            socket.ping();
                         }
-                    }, HEARTBEAT_MS);
+                    }, heartbeatMs);
                     heartbeat.unref?.();
                     resolve();
                 });
@@ -334,12 +411,34 @@ export function createHubServer(options) {
                 clearInterval(heartbeat);
                 heartbeat = null;
             }
-            for (const socket of clients) {
-                socket.close(1001, 'hub-shutdown');
-            }
+            // Not through `drop()`: the Hub is going away, and its per-client
+            // bookkeeping with it.
             clients.clear();
+            for (const socket of wss.clients) {
+                if (socket.phase === Phase.READY) {
+                    socket.close(1001, 'hub-shutdown');
+                } else {
+                    socket.terminate();
+                }
+            }
+            // ws waits for every socket to close and Node for every connection
+            // to end; a peer that never answers the close must not hold the
+            // Hub up, or a restart never gets as far as exiting.
+            const force = setTimeout(() => {
+                for (const socket of wss.clients) {
+                    socket.terminate();
+                }
+                httpServer.closeAllConnections?.();
+            }, STOP_GRACE_MS);
+            force.unref?.();
             return new Promise((resolve) => {
-                wss.close(() => httpServer.close(() => resolve()));
+                wss.close(() =>
+                    httpServer.close(() => {
+                        clearTimeout(force);
+                        resolve();
+                    })
+                );
+                httpServer.closeIdleConnections?.();
             });
         },
 

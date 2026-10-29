@@ -24,7 +24,7 @@ import { watchState } from './watchState';
 // [hub] The Hub owns the single VRChat pipeline socket and relays messages to
 // mirror clients; see src/hub/shared/pipelineRelay.js.
 import { isMirrorMode } from '../hub/shared/mode.js';
-import { emitPipelineMessage, setPipelineInjector } from '../hub/shared/pipelineRelay.js';
+import { emitPipelineMessage, retryPipelineInit, setPipelineInjector } from '../hub/shared/pipelineRelay.js';
 
 import * as workerTimers from 'worker-timers';
 
@@ -66,13 +66,9 @@ export function initWebsocket() {
         })
         .catch((err) => {
             console.error('WebSocket init error:', err);
-            // [hub] Try again: one failed token fetch after a network blip
-            // used to leave the pipeline down until "refresh friends".
-            workerTimers.setTimeout(() => {
-                if (watchState.isLoggedIn) {
-                    initWebsocket();
-                }
-            }, 5000);
+            // [hub] Try again, backing off: one failed token fetch after a
+            // network blip used to leave the pipeline down until "refresh friends".
+            retryPipelineInit(initWebsocket, () => watchState.isLoggedIn);
         });
 }
 

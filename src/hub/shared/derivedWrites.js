@@ -75,13 +75,39 @@ export const DERIVED_WRITES = Object.freeze(
         'addAvatarTimeSpent',
 
         // services/database/userProfile.js — the cache the bio diff compares
-        // against (userCoordinator.js). A mirror runs the same comparison on
-        // every relayed user update and whenever someone opens a profile; had
-        // it updated the cache, the Hub would compare against the new bio,
-        // find nothing changed, and never write the feed row only it writes.
+        // against (userCoordinator.js). The diff is the Hub's (see
+        // MIRROR_ANSWERED_READS); a mirror writing the cache would make the
+        // Hub compare against the new bio and never log the change.
         'setUserProfile'
     ])
 );
+
+/**
+ * Reads a mirror answers itself instead of asking the Hub's database.
+ *
+ * `getUserProfile` is what upstream's bio diff compares a fetched public
+ * profile against (`userCoordinator.js#updateUserProfile`), and what decides
+ * whether a profile is due for a refresh (`refreshStaleUserProfile`). Since
+ * upstream 080d7737 the diff runs on HTTP responses, not on pipeline events,
+ * so a mirror and the Hub no longer see the same inputs: a profile a mirror
+ * opens is fetched through the Hub, but only the mirror processed it. The
+ * mirror then showed and notified a change it could not write, again on
+ * every open, while the Hub never logged it.
+ *
+ * Now the Hub processes every profile response that passes through it
+ * (`server/profileWatch.js`) and sends the rows it writes to the mirrors as
+ * `feed` events. A mirror's own diff must find nothing, and its refresh must
+ * never fire (the Hub refreshes), so it is answered with "unchanged and just
+ * fetched": the profile it already holds, dated now.
+ */
+export const MIRROR_ANSWERED_READS = Object.freeze(new Set(['getUserProfile']));
+
+/**
+ * Inserts whose rows only the Hub can produce, so a mirror cannot derive them
+ * from the relayed pipeline the way it derives GPS or status rows. The Hub
+ * sends each persisted entry to the mirrors as a `feed` event.
+ */
+export const HUB_BROADCAST_WRITES = Object.freeze(new Set(['addBioToDatabase']));
 
 /**
  * Derived inserts that resolve to the persisted entry, `{ ...entry, rowId }`,
@@ -181,6 +207,16 @@ export const SCHEMA_WRITES = Object.freeze(new Set(['upgradeDatabaseVersion', 'o
  */
 export function mirrorSuppressedMethods() {
     return new Set([...DERIVED_WRITES, ...SCHEMA_WRITES, ...Object.keys(CONDITIONAL_WRITES)]);
+}
+
+/**
+ * Every method the guard wraps in some mode: the suppressed ones, the reads a
+ * mirror answers, and the Hub's broadcast inserts.
+ *
+ * @returns {Set<string>}
+ */
+export function guardedMethods() {
+    return new Set([...mirrorSuppressedMethods(), ...MIRROR_ANSWERED_READS, ...HUB_BROADCAST_WRITES]);
 }
 
 /**

@@ -7,6 +7,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { statSync } from 'node:fs';
 
 import { watch } from 'vue';
 
@@ -24,6 +25,7 @@ import { auditSessionChanges, sessionCaller } from './sessionAudit.js';
 import {
     createClientSessionPolicy,
     createSessionLock,
+    answerDialogsHeadlessly,
     createSignInGate,
     governSignIn,
     guardCookieJar
@@ -36,13 +38,20 @@ import { applyPendingImport } from './pendingImport.js';
 import { EXPECTED_DATABASE_VERSION } from '../shared/schema.js';
 import { isEchoedIpc } from '../shared/ipcRouting.js';
 import { resolveDatabasePath } from '../migrate/dataDir.js';
+import { summarizeDatabase } from '../migrate/snapshot.js';
 import { installNativeStubs } from '../bootstrap/nativeStubs.js';
 import { setPipelineObserver } from '../shared/pipelineRelay.js';
 import { startHubCore, startHubRuntime } from '../bootstrap/core.js';
 import { UplinkKind } from '../client/uplink.js';
 import { withRequestCoalescing } from './requestCoalescer.js';
+import { createOrderedQueue, replayGameLogBacklog } from '../shared/gameLogReplay.js';
+import { createProfileWatch } from './profileWatch.js';
+import { observeHubWrites } from '../client/databaseGuard.js';
 import { addGameLogEntry, tryLoadPlayerList } from '../../coordinators/gameLogCoordinator';
 import { runInitFriendsListFlow } from '../../coordinators/friendSyncCoordinator';
+import { applyPublicProfile } from '../../coordinators/userCoordinator';
+import { userRequest } from '../../api';
+import { dbVars } from '../../services/database';
 import { i18n } from '../../plugins/i18n';
 import { AppDebug } from '../../services/appConfig';
 import { wsState } from '../../services/websocket.js';
@@ -73,23 +82,6 @@ function bindNatives(natives) {
         globalThis.window.SQLite = natives.SQLite;
         globalThis.window.WebApi = natives.WebApi;
         globalThis.window.VRCXStorage = natives.VRCXStorage;
-    }
-}
-
-/**
- * Replays a client's start-up backlog the way `gameLogCoordinator.js#updateGameLog`
- * does: the location each entry belongs to is tracked from the backlog's own
- * `location` entries, regardless of the game state at the time.
- *
- * @param {object[]} entries - parsed entries, as `gameLogService.getAll()` returns them
- */
-function replayGameLogBacklog(entries) {
-    let location = '';
-    for (const gameLog of entries) {
-        if (gameLog?.type === 'location') {
-            location = gameLog.location;
-        }
-        addGameLogEntry(gameLog, location);
     }
 }
 
@@ -253,8 +245,13 @@ export async function runHub(options = {}) {
         friendRetryTimer.unref?.();
     };
 
+    // Nobody can answer a dialog on a Hub. Upstream awaits some of them (the
+    // primary password before a sign-in), and one that never settled held
+    // the session lock for good. Each is answered at once as cancelled.
+    answerDialogsHeadlessly(stores.modal, log);
+
     // One authority over re-logins; see server/signInAuthority.js.
-    governSignIn(stores.auth, {
+    const signInAuthority = governSignIn(stores.auth, {
         gate: signInGate,
         lock: sessionLock,
         jar: natives.WebApi,
@@ -262,8 +259,10 @@ export async function runHub(options = {}) {
         log,
         primaryPasswordEnabled: () => stores.advancedSettings?.enablePrimaryPassword === true,
         onSignOutDeclined: () => retryFriendList(),
+        isSignedIn: () => watchState.isLoggedIn === true,
         // A user from auth/user, and data from outside it: auth/user alone
         // once answered while everything else said "Missing Credentials".
+        // Only a 401 is a "no"; anything else unexpected is "can't tell".
         sessionAnswers: async () => {
             const get = async (path) =>
                 JSON.parse(
@@ -272,14 +271,21 @@ export async function runHub(options = {}) {
                     )
                 );
             const me = await get('auth/user');
+            if (me.status === 401) {
+                return 'no';
+            }
             if (me.status !== 200) {
-                return false;
+                return 'unknown';
             }
             const user = JSON.parse(me.message);
             if (!user?.id || user.requiresTwoFactorAuth) {
-                return false;
+                return 'no';
             }
-            return (await get('auth/user/friends?offline=false&n=1')).status === 200;
+            const friends = await get('auth/user/friends?offline=false&n=1');
+            if (friends.status === 200) {
+                return 'yes';
+            }
+            return friends.status === 401 ? 'no' : 'unknown';
         }
     });
     log(`Data core up: ${Object.keys(stores).length} stores`);
@@ -319,8 +325,30 @@ export async function runHub(options = {}) {
                 void stores.auth.handleAutoLogin();
             }
         },
+        signOut: () => signInAuthority.signOutByPerson(),
         log
     });
+    // The bio log; see server/profileWatch.js.
+    const profileWatch = createProfileWatch({
+        applyProfile: (json) => applyPublicProfile(json),
+        fetchProfile: (userId) => userRequest.getPublicProfile({ userId }),
+        markFetched: async (userId) => {
+            if (!dbVars.userPrefix) {
+                return;
+            }
+            await natives.SQLite.ExecuteNonQuery(
+                `UPDATE ${dbVars.userPrefix}_user_profile SET updated_at = @updated_at WHERE user_id = @user_id`,
+                new Map([
+                    ['@updated_at', new Date().toJSON()],
+                    ['@user_id', userId]
+                ])
+            );
+        },
+        isFriend: (userId) => stores.friend.friends.has(userId),
+        canFetch: () => watchState.isLoggedIn && watchState.isFriendsLoaded,
+        log
+    });
+
     const handleCall = async (className, method, args, client) => {
         if (config.verbose) {
             log(`call ${className}.${method} from ${client?.clientName ?? '?'}`);
@@ -328,11 +356,14 @@ export async function runHub(options = {}) {
         if (className === 'SQLite' && (method === 'ExecuteNonQuery' || method === 'ExecuteInsert')) {
             configSync.observe(args?.[0], args?.[1] ?? null);
         }
-        return sessionCaller.run(client?.clientName ?? 'a client', () =>
+        const result = await sessionCaller.run(client?.clientName ?? 'a client', () =>
             clientSessionPolicy(className, method, args, client, (callArgs) =>
                 coalesced(className, method, callArgs, client)
             )
         );
+        // After the client has its answer, outside its session context.
+        setImmediate(() => profileWatch.observeClientCall(className, method, args, result));
+        return result;
     };
 
     /**
@@ -354,6 +385,7 @@ export async function runHub(options = {}) {
             });
     }
 
+    const adminSqlite = sqliteGate.forOwner('admin');
     const handleAdmin = createAdminHandler({
         configDir: config.configDir,
         databasePath,
@@ -366,7 +398,24 @@ export async function runHub(options = {}) {
             clientCount: server.clientCount
         }),
         requestRestart,
-        log
+        log,
+        // Through the Hub's own connection, as its own gate owner so a
+        // client's open transaction is waited for.
+        liveDatabase: config.dryRun
+            ? null
+            : {
+                  inspect: () =>
+                      summarizeDatabase(async (sql) => {
+                          const json = await adminSqlite.ExecuteJson(sql, null);
+                          return json ? JSON.parse(json) : [];
+                      }, statSync(databasePath).size),
+                  // A consistent, self-contained copy. It holds the database
+                  // for as long as it takes, which is the price of not opening
+                  // the file a second time from this process.
+                  copyTo: async (destPath) => {
+                      await adminSqlite.ExecuteNonQuery('VACUUM INTO @path', new Map([['@path', destPath]]));
+                  }
+              }
     });
 
     // --- game state -------------------------------------------------------
@@ -493,6 +542,9 @@ export async function runHub(options = {}) {
             pipelineConnected: wsState.connected
         }),
         onConnect: (client) => {
+            // A client back on a new link has failed every call of the old one,
+            // so a transaction it had open there is finished with.
+            sqliteGate.abandon(client.clientId).catch(() => {});
             registry.attach(client.clientId, client.clientName);
             client.uplinkStats = { gamelog: 0, backlog: 0, ipc: 0, gameState: 0, lastAt: 0 };
             if (stores.user.currentUser?.id) {
@@ -502,8 +554,13 @@ export async function runHub(options = {}) {
         },
         onUplink: (kind, data, client) => handleUplink(kind, data, client),
         onDisconnect: (client) => {
-            registry.detach(client.clientId);
-            clientSqliteViews.delete(client.clientId);
+            // The old link of a client that is already back on a new one can
+            // close late; that client has not gone anywhere.
+            if (!server.clientList.some((other) => other.clientId === client.clientId)) {
+                registry.detach(client.clientId);
+                clientSqliteViews.delete(client.clientId);
+                sqliteGate.abandon(client.clientId).catch(() => {});
+            }
             broadcastHubState();
         },
         onAdmin: handleAdmin
@@ -530,30 +587,35 @@ export async function runHub(options = {}) {
                     if (stats) {
                         stats.gamelog += data?.length ?? 0;
                     }
-                    for (const line of data ?? []) {
-                        stores.gameLog.addGameLogEvent(line);
-                    }
-                    server.broadcast(EventType.GAMELOG, data);
+                    inGameLogOrder(kind, async () => {
+                        // As upstream's Linux poll does with one batch.
+                        await Promise.all((data ?? []).map((line) => stores.gameLog.addGameLogEvent(line)));
+                        await server.broadcast(EventType.GAMELOG, data);
+                    });
                     break;
 
                 case UplinkKind.GAME_LOG_BACKLOG:
                     if (stats) {
                         stats.backlog += data?.length ?? 0;
                     }
-                    replayGameLogBacklog(Array.isArray(data) ? data : []);
-                    server.broadcast(EventType.GAMELOG_BACKLOG, data);
+                    inGameLogOrder(kind, async () => {
+                        await replayGameLogBacklog(Array.isArray(data) ? data : [], addGameLogEntry);
+                        await server.broadcast(EventType.GAMELOG_BACKLOG, data);
+                    });
                     break;
 
                 case UplinkKind.IPC:
                     if (stats) {
                         stats.ipc += 1;
                     }
-                    stores.vrcx.ipcEvent(data);
-                    // `Ping`, `MsgPing` and `Event7List` are processed on the
-                    // sender as well as here; echoing them would double that.
-                    if (isEchoedIpc(data)) {
-                        server.broadcast(EventType.IPC, data);
-                    }
+                    inGameLogOrder(kind, async () => {
+                        await stores.vrcx.ipcEvent(data);
+                        // `Ping`, `MsgPing` and `Event7List` are processed on the
+                        // sender as well as here; echoing them would double that.
+                        if (isEchoedIpc(data)) {
+                            await server.broadcast(EventType.IPC, data);
+                        }
+                    });
                     break;
 
                 case UplinkKind.GAME_STATE:
@@ -571,9 +633,20 @@ export async function runHub(options = {}) {
         }
     }
 
+    // Game log lines, the start-up backlog and Photon events are processed
+    // in the order they arrived, each batch finished before the next starts;
+    // see shared/gameLogReplay.js.
+    const inGameLogOrder = createOrderedQueue((kind, err) => log(`Failed to handle uplink "${kind}"`, err));
+
     // Relay every VRChat pipeline message to the connected clients.
     setPipelineObserver((raw) => {
         server.broadcast(EventType.PIPELINE, raw);
+        profileWatch.onPipeline(raw);
+    });
+
+    // Rows a mirror cannot derive from the pipeline, as the Hub wrote them.
+    observeHubWrites((method, entry) => {
+        server.broadcast(EventType.FEED, entry).catch(() => {});
     });
 
     // The status bar on a mirror shows the *Hub's* pipeline, since the mirror
@@ -626,7 +699,8 @@ export async function runHub(options = {}) {
             stats: {
                 requests: coalesced.stats,
                 transactions: sqliteGate.stats,
-                settings: configSync.stats
+                settings: configSync.stats,
+                profiles: profileWatch.stats
             }
         })
     });
@@ -683,6 +757,8 @@ export async function runHub(options = {}) {
         clearTimeout(friendRetryTimer);
         stopPipelineWatch();
         setPipelineObserver(null);
+        observeHubWrites(null);
+        profileWatch.dispose();
         registry.dispose();
         await server.stop();
         await status.stop();

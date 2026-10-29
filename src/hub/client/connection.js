@@ -33,6 +33,18 @@ const CALL_TIMEOUT_MS = 30000;
 const HANDSHAKE_TIMEOUT_MS = 15000;
 const RECONNECT_BASE_MS = 1000;
 const RECONNECT_MAX_MS = 30000;
+/**
+ * The Hub's own heartbeat is a WebSocket-level ping, which a browser answers
+ * without telling the page, so the page cannot tell a quiet link from a dead
+ * one. A link whose TCP connection vanished (Wi-Fi gone, the Hub's box off)
+ * stayed "ready" until TCP gave up, and everything sent meanwhile was lost.
+ * So the client pings too, and a link it has heard nothing on for
+ * `LIVENESS_TIMEOUT_MS` is treated as closed.
+ */
+const PING_INTERVAL_MS = 10000;
+const LIVENESS_TIMEOUT_MS = 30000;
+/** Uplinks kept for re-sending until the Hub acknowledges them; oldest dropped beyond this. */
+const UNACKED_UPLINK_LIMIT = 5000;
 
 /**
  * One id per client process, sent in every `hello`. The Hub keys per-client
@@ -40,6 +52,9 @@ const RECONNECT_MAX_MS = 30000;
  * is recognised as the same machine rather than a new one.
  */
 export const CLIENT_ID = randomNonce();
+
+/** Uplink numbers, per process like `CLIENT_ID`, which the Hub tracks them by. */
+let uplinkNumber = 0;
 
 export const ConnectionState = {
     IDLE: 'idle',
@@ -69,6 +84,8 @@ export class HubRejectedError extends Error {
  * @property {(state: string, detail?: any) => void} [onStateChange]
  * @property {boolean} [autoReconnect]
  * @property {typeof WebSocket} [WebSocketImpl]
+ * @property {number} [pingIntervalMs]
+ * @property {number} [livenessTimeoutMs]
  */
 
 /**
@@ -82,7 +99,9 @@ export function createHubConnection(options) {
         onEvent = () => {},
         onStateChange = () => {},
         autoReconnect = true,
-        WebSocketImpl = globalThis.WebSocket
+        WebSocketImpl = globalThis.WebSocket,
+        pingIntervalMs = PING_INTERVAL_MS,
+        livenessTimeoutMs = LIVENESS_TIMEOUT_MS
     } = options;
 
     /** @type {WebSocket | null} */
@@ -108,6 +127,10 @@ export function createHubConnection(options) {
 
     /** @type {Map<number, {resolve: Function, reject: Function, timer: any}>} */
     const pending = new Map();
+    /** @type {Map<number, {kind: string, data: any}>} sent, in order, not yet acknowledged */
+    const unackedUplinks = new Map();
+    let pingTimer = null;
+    let lastHeardAt = 0;
     /** Resolved once the current attempt reaches `welcome`. */
     let handshake = null;
     let welcomeInfo = null;
@@ -226,6 +249,9 @@ export function createHubConnection(options) {
                 welcomeInfo = frame.p ?? {};
                 reconnectAttempts = 0;
                 clearHandshakeTimer();
+                // Before anything new goes up: these are older.
+                resendUnackedUplinks();
+                startPinging();
                 setState(ConnectionState.READY, welcomeInfo);
                 handshake?.resolve(welcomeInfo);
                 handshake = null;
@@ -262,8 +288,89 @@ export function createHubConnection(options) {
                 onEvent(frame.p?.event, frame.p?.data);
                 break;
 
+            case FrameType.UPLINK_ACK:
+                for (const number of unackedUplinks.keys()) {
+                    if (number > frame.p?.u) {
+                        break;
+                    }
+                    unackedUplinks.delete(number);
+                }
+                break;
+
             default:
                 break;
+        }
+    }
+
+    function resendUnackedUplinks() {
+        for (const [number, { kind, data }] of unackedUplinks) {
+            sendSealed({ t: FrameType.UPLINK, p: { kind, data, u: number } }).catch((err) => {
+                console.error('[hub] Failed to re-send an uplink:', err);
+            });
+        }
+    }
+
+    function startPinging() {
+        stopPinging();
+        lastHeardAt = Date.now();
+        pingTimer = setInterval(() => {
+            if (Date.now() - lastHeardAt > livenessTimeoutMs) {
+                console.warn(`[hub] Nothing from the Hub in ${livenessTimeoutMs / 1000} s; reconnecting`);
+                abandonSocket(4010, 'liveness-timeout');
+                return;
+            }
+            sendSealed({ i: ++seq, t: FrameType.PING }).catch(() => {
+                // A failed send is the dead link the timeout is there to catch.
+            });
+        }, pingIntervalMs);
+    }
+
+    function stopPinging() {
+        if (pingTimer) {
+            clearInterval(pingTimer);
+            pingTimer = null;
+        }
+    }
+
+    /**
+     * Give up on the current socket now rather than when it says it closed: a
+     * dead TCP connection can take minutes to report that.
+     *
+     * @param {number} code
+     * @param {string} reason
+     */
+    function abandonSocket(code, reason) {
+        const dead = socket;
+        if (!dead) {
+            return;
+        }
+        dead.onmessage = null;
+        dead.onclose = null;
+        try {
+            dead.close(code, reason);
+        } catch {
+            // Closing is a courtesy; the teardown below is what matters.
+        }
+        teardown();
+    }
+
+    /** The current socket is gone: fail what waited on it, and try again. */
+    function teardown() {
+        socket = null;
+        sealer = null;
+        opener = null;
+        stopPinging();
+        clearHandshakeTimer();
+        const wasReady = state === ConnectionState.READY;
+        if (state !== ConnectionState.REJECTED) {
+            setState(ConnectionState.CLOSED);
+        }
+        const error = new Error('Hub connection closed');
+        failPending(error);
+        handshake?.reject(error);
+        handshake = null;
+        if (wasReady || !closedByUs) {
+            scheduleReconnect();
         }
     }
 
@@ -313,6 +420,7 @@ export function createHubConnection(options) {
         };
 
         socket.onmessage = (message) => {
+            lastHeardAt = Date.now();
             const handler =
                 typeof message.data === 'string' ? handlePlaintext(message.data) : handleSealed(message.data);
             handler.catch((err) => {
@@ -333,21 +441,7 @@ export function createHubConnection(options) {
         };
 
         socket.onclose = () => {
-            socket = null;
-            sealer = null;
-            opener = null;
-            clearHandshakeTimer();
-            const wasReady = state === ConnectionState.READY;
-            if (state !== ConnectionState.REJECTED) {
-                setState(ConnectionState.CLOSED);
-            }
-            const error = new Error('Hub connection closed');
-            failPending(error);
-            handshake?.reject(error);
-            handshake = null;
-            if (wasReady || !closedByUs) {
-                scheduleReconnect();
-            }
+            teardown();
         };
 
         return promise;
@@ -432,12 +526,14 @@ export function createHubConnection(options) {
 
         /**
          * Push locally-sourced data (gamelog lines, Photon events, game state)
-         * to the Hub. Fire and forget: the Hub persists it and echoes it back
-         * as a broadcast event.
+         * to the Hub. The Hub persists it and echoes it back as a broadcast
+         * event.
          *
          * Answers synchronously whether the frame was handed to the socket.
          * `client/uplink.js` queues what could not be sent and flushes it on
-         * the next `ready`, so a link blip must not silently swallow data.
+         * the next `ready`. What was handed over is kept here until the Hub
+         * acknowledges it, and sent again after a reconnect, so a link that
+         * died under it does not lose it either.
          *
          * @param {string} kind
          * @param {any} data
@@ -447,7 +543,14 @@ export function createHubConnection(options) {
             if (state !== ConnectionState.READY || !socket) {
                 return false;
             }
-            sendSealed({ t: FrameType.UPLINK, p: { kind, data } }).catch((err) => {
+            const number = ++uplinkNumber;
+            unackedUplinks.set(number, { kind, data });
+            if (unackedUplinks.size > UNACKED_UPLINK_LIMIT) {
+                const [oldest] = unackedUplinks.keys();
+                unackedUplinks.delete(oldest);
+                console.warn('[hub] Too many unacknowledged uplinks; dropped the oldest');
+            }
+            sendSealed({ t: FrameType.UPLINK, p: { kind, data, u: number } }).catch((err) => {
                 console.error('[hub] Failed to uplink:', err);
             });
             return true;
@@ -460,6 +563,7 @@ export function createHubConnection(options) {
                 reconnectTimer = null;
             }
             clearHandshakeTimer();
+            stopPinging();
             failPending(new Error('Hub connection closed by client'));
             socket?.close(1000, 'client-shutdown');
             socket = null;
