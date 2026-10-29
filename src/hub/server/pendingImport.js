@@ -131,7 +131,14 @@ export async function applyPendingImport(options) {
         return setAside(`digest mismatch (expected ${record.sha256}, got ${digest})`);
     }
 
-    const { backupPath } = replaceDatabase(databasePath, staged, { move: true, tag: 'pre-import' });
+    let backupPath;
+    try {
+        ({ backupPath } = replaceDatabase(databasePath, staged, { move: true, tag: 'pre-import' }));
+    } catch (err) {
+        // replaceDatabase leaves the current file in place when it fails, so
+        // the Hub can start on it; left staged, every boot would fail again.
+        return setAside(`it could not be put in place (${err?.code ?? err?.message})`);
+    }
     const applied = { ...record, appliedAt: new Date().toISOString(), backupPath, databasePath };
     writeFileSync(join(configDir, LAST_IMPORT_FILE), `${JSON.stringify(applied, null, 2)}\n`, 'utf8');
     rmSync(dir, { recursive: true, force: true });

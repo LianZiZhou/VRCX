@@ -178,6 +178,7 @@ jobs:
           path: |
             build/hub/main.js
             build/hub/migrate.js
+            build/hub/snapshot-child.js
             build/hub/package.json
             build/hub/assets/
           retention-days: 7

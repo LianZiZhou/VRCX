@@ -87,7 +87,7 @@ function build() {
         'utf8'
     );
 
-    for (const entry of ['main.js', 'migrate.js']) {
+    for (const entry of ['main.js', 'migrate.js', 'snapshot-child.js']) {
         if (!existsSync(join(outDir, entry))) {
             throw new Error(`The bundle did not produce ${entry}`);
         }

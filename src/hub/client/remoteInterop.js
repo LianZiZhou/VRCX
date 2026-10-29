@@ -155,11 +155,12 @@ export function createRemoteSQLite(transport) {
 /**
  * @param {HubTransport} transport
  * @param {object} localWebApi - the machine-local `WebApi` binding, used for uploads and third-party URLs
- * @param {{ endpointDomain?: () => string }} [options] - the Hub's API endpoint, read per request
+ * @param {{ endpointDomain?: () => string, onSignOutSent?: () => void }} [options] - the Hub's API endpoint,
+ *   read per request; and what to do once the person's own sign-out is on its way to the Hub
  * @returns {object} a stand-in for the `WebApi` global
  */
 export function createRemoteWebApi(transport, localWebApi, options = {}) {
-    const { endpointDomain = () => '' } = options;
+    const { endpointDomain = () => '', onSignOutSent = () => {} } = options;
 
     /**
      * @param {any} requestOptions
@@ -243,7 +244,13 @@ export function createRemoteWebApi(transport, localWebApi, options = {}) {
         async ClearCookies() {
             // Only the person's own "Log out" signs the Hub out; the Hub
             // ignores the automatic ones (see server/signInAuthority.js).
-            return transport.call('WebApi', 'ClearCookies', [{ userInitiated: consumeSignOutIntent() }]);
+            const userInitiated = consumeSignOutIntent();
+            if (userInitiated) {
+                // Before the call: the Hub's jar stays usable until the clear
+                // lands, and nothing here may sign back in on it meanwhile.
+                onSignOutSent();
+            }
+            return transport.call('WebApi', 'ClearCookies', [{ userInitiated }]);
         }
     };
 }

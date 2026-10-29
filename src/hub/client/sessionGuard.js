@@ -13,10 +13,13 @@
  *     reloads once the Hub's session has stayed usable for two checks in a
  *     row. Reloads are capped, so a Hub whose session keeps dying does not
  *     reload the mirror every few seconds.
- *   - The exported `logout` -- the person's own "Log out", which upstream
- *     confirms in a dialog and then signs out from inside the store -- marks a
- *     sign-out intent. `remoteInterop.js` sends it with `ClearCookies`, and
- *     the Hub clears its session only when it is there.
+ *   - The exported `logout` -- the person's own "Log out" -- asks for
+ *     confirmation itself and, once the person has said yes, marks a sign-out
+ *     intent and signs out. `remoteInterop.js` sends the intent with
+ *     `ClearCookies`, and the Hub clears its session only when it is there.
+ *     Upstream confirms inside the store, out of reach, so marking the intent
+ *     around its `logout()` armed it before the answer: a cancelled dialog
+ *     left it live for whatever cleared cookies next (a mistyped 2FA code).
  *
  * Both are replaced from a Pinia plugin, registered before the app is mounted,
  * so even a component that destructures the action gets the replacement.
@@ -41,6 +44,14 @@ let signOutIntentUntil = 0;
 /** The person asked to log out; the next cookie clear is theirs. */
 export function markSignOutIntent(now = Date.now()) {
     signOutIntentUntil = now + SIGN_OUT_INTENT_MS;
+}
+
+/**
+ * @param {number} [now]
+ * @returns {boolean} whether the person's sign-out is under way and its cookie clear not sent yet
+ */
+export function signOutPending(now = Date.now()) {
+    return now < signOutIntentUntil;
 }
 
 /**
@@ -70,6 +81,11 @@ function reloadBudget(storage, now) {
     };
     return {
         available: () => read().length < MAX_RELOADS,
+        /** @returns {number} ms until the oldest reload leaves the window and frees a slot */
+        freeIn: () => {
+            const list = read();
+            return list.length < MAX_RELOADS ? 0 : Math.min(...list) + RELOAD_WINDOW_MS - now();
+        },
         spend: () => {
             try {
                 storage?.setItem(RELOADS_KEY, JSON.stringify([...read(), now()]));
@@ -84,6 +100,7 @@ function reloadBudget(storage, now) {
  * @typedef {object} SessionGuardOptions
  * @property {() => Promise<boolean>} isHubSessionUsable - whether the Hub answers `auth/user` with a user
  * @property {() => void} reload - start this client over
+ * @property {() => Promise<boolean>} confirm - ask the person whether to log out, as upstream's `logout()` does
  * @property {(message: string) => void} [log]
  * @property {number} [pollMs]
  * @property {typeof setTimeout} [setTimer]
@@ -99,6 +116,7 @@ export function createSessionGuard(options) {
     const {
         isHubSessionUsable,
         reload,
+        confirm,
         log = (message) => console.warn(message),
         pollMs = RECOVERY_POLL_MS,
         setTimer = setTimeout,
@@ -108,6 +126,7 @@ export function createSessionGuard(options) {
     const budget = reloadBudget(storage, now);
     let recovering = false;
     let usableInARow = 0;
+    let toldCapped = false;
 
     async function poll() {
         let usable = false;
@@ -124,8 +143,14 @@ export function createSessionGuard(options) {
                 reload();
                 return;
             }
-            log('[hub] The Hub is signed in again, but this window reloaded often already; reload it by hand');
-            recovering = false;
+            // Not giving up: whatever failed on a usable session (the friend
+            // list on a 502, a timed-out call) is only fixed by a reload, and
+            // nothing else ever asks for one. Wait for a slot instead.
+            if (!toldCapped) {
+                toldCapped = true;
+                log('[hub] The Hub is signed in again, but this window reloaded often already; reloading later');
+            }
+            setTimer(poll, Math.max(pollMs, budget.freeIn()));
             return;
         }
         setTimer(poll, pollMs);
@@ -145,8 +170,8 @@ export function createSessionGuard(options) {
         if (store.$id !== 'Auth') {
             return;
         }
-        if (typeof store.handleLogoutEvent === 'function') {
-            const handleLogoutEvent = store.handleLogoutEvent;
+        const handleLogoutEvent = store.handleLogoutEvent;
+        if (typeof handleLogoutEvent === 'function') {
             store.handleLogoutEvent = async (...args) => {
                 if (!isMirrorMode()) {
                     return handleLogoutEvent(...args);
@@ -156,11 +181,24 @@ export function createSessionGuard(options) {
         }
         if (typeof store.logout === 'function') {
             const logout = store.logout;
-            store.logout = (...args) => {
-                if (isMirrorMode()) {
-                    markSignOutIntent(now());
+            store.logout = async (...args) => {
+                if (!isMirrorMode() || typeof handleLogoutEvent !== 'function') {
+                    return logout(...args);
                 }
-                return logout(...args);
+                // What upstream's logout() does, with the intent marked
+                // between the answer and the sign-out.
+                let ok = false;
+                try {
+                    ok = await confirm();
+                } catch {
+                    return;
+                }
+                if (!ok) {
+                    return;
+                }
+                globalThis.document?.getElementById?.('login-container-style')?.remove();
+                markSignOutIntent(now());
+                return handleLogoutEvent();
             };
         }
     }

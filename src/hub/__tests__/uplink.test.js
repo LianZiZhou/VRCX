@@ -211,6 +211,36 @@ describe('while the link is down', () => {
         ]);
     });
 
+    it('on a link that still owes frames, announces a running game ahead of them and again after', () => {
+        uplinkGameState({ isGameRunning: true, isSteamVRRunning: false });
+        uplinkGameLogLines(['["joined"]']);
+        linkUp = true;
+        const frames = [];
+        setUplinkSender((kind, data, opts) => {
+            frames.push(opts?.once ? `${kind} (once)` : kind);
+            return true;
+        });
+        notifyUplinkReady({ resendUnacked: () => frames.push('re-sent') });
+        // Ahead: the re-sent lines are a running game's on a fresh Hub. After:
+        // they may carry an older state. Neither waits to be acknowledged.
+        expect(frames).toEqual([
+            `${UplinkKind.GAME_STATE} (once)`,
+            're-sent',
+            UplinkKind.GAME_STATE,
+            UplinkKind.GAME_LOG
+        ]);
+    });
+
+    it('announces a stopped game after the lines from before it stopped', () => {
+        uplinkGameState({ isGameRunning: true, isSteamVRRunning: false });
+        uplinkGameLogLines(['["left"]']);
+        uplinkGameState({ isGameRunning: false, isSteamVRRunning: false });
+        linkUp = true;
+        const flushed = notifyUplinkReady({ resendUnacked: () => sent.push(['re-sent']) });
+        expect(flushed).toEqual({ gameState: true, backlog: 0, lines: 1, ipc: 0 });
+        expect(sent.map(([kind]) => kind)).toEqual(['re-sent', UplinkKind.GAME_LOG, UplinkKind.GAME_STATE]);
+    });
+
     it('does not latch the game state dedupe on a frame that never went out', () => {
         uplinkGameState({ isGameRunning: true, isSteamVRRunning: false });
         expect(sent).toEqual([]);

@@ -27,7 +27,7 @@ function setup(options = {}) {
             }
         },
         markFetched: (userId) => marked.push(userId),
-        isFriend: (userId) => userId !== 'usr_stranger',
+        isFriend: options.isFriend ?? ((userId) => userId !== 'usr_stranger'),
         canFetch: () => options.canFetch?.() ?? true,
         refreshMs: 1000,
         spacingMs: 10,
@@ -107,6 +107,19 @@ describe('profile watch', () => {
         watch.onPipeline(pipeline('friend-online', 'usr_a'));
         await new Promise((resolve) => setTimeout(resolve, 50));
         expect(fetched).toEqual([]);
+    });
+
+    it('does not remember strangers whose profile a client fetched', async () => {
+        const friends = new Set();
+        const { watch, fetched, marked } = setup({ isFriend: (userId) => friends.has(userId) });
+        watch.observeClientCall('WebApi', 'Execute', [{ url: `${API}/profile/usr_s` }], profileResult({ id: 'usr_s' }));
+        expect(marked).toEqual(['usr_s']);
+
+        // Had the stranger been remembered, this would not be due yet.
+        friends.add('usr_s');
+        watch.onPipeline(pipeline('friend-online', 'usr_s'));
+        await vi.waitFor(() => expect(fetched).toEqual(['usr_s']));
+        watch.dispose();
     });
 
     it('does not fetch while signed out, and does not mark a failed fetch', async () => {

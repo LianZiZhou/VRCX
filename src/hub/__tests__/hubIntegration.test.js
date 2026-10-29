@@ -21,6 +21,13 @@ import { EventType, PROTOCOL_VERSION } from '../shared/protocol.js';
 import { getHubMode, HubMode, setHubMode } from '../shared/mode.js';
 import { runHub } from '../server/runHub.js';
 
+/**
+ * Every connection in this process shares one clientId, and the Hub does not
+ * echo an uplink to its sender's links, so a sender stands in for a second
+ * machine with this one.
+ */
+const SENDING_MACHINE = 'sending-machine-0001';
+
 describe('hub end to end', () => {
     let dataDir;
     let hub;
@@ -113,7 +120,7 @@ describe('hub end to end', () => {
         expect(received[0]).toBe(message);
     });
 
-    it('accepts uplinked game log lines and echoes them to all clients', async () => {
+    it('accepts uplinked game log lines, echoes them to the other clients and acknowledges the sender', async () => {
         const received = [];
         await connectClient({
             onEvent: (event, data) => {
@@ -122,7 +129,17 @@ describe('hub end to end', () => {
                 }
             }
         });
-        const sender = await connectClient();
+        const echoedToSender = [];
+        const handled = [];
+        const sender = await connectClient({
+            clientId: SENDING_MACHINE,
+            onEvent: (event, data) => {
+                if (event === EventType.GAMELOG) {
+                    echoedToSender.push(data);
+                }
+            },
+            onUplinkHandled: (kind, data) => handled.push([kind, data])
+        });
 
         // An `event` line: it writes a gamelog row without triggering the
         // user/world lookups that a player-joined would, keeping this test
@@ -137,6 +154,9 @@ describe('hub end to end', () => {
 
         await vi.waitFor(() => expect(received.length).toBeGreaterThanOrEqual(1));
         expect(received[0]).toEqual([line]);
+        // The sender handles its own copy on the acknowledgement instead.
+        await vi.waitFor(() => expect(handled).toEqual([['gamelog-raw', [line]]]));
+        expect(echoedToSender).toEqual([]);
     });
 
     it('tells a client the Hub state as it attaches', async () => {
@@ -219,7 +239,7 @@ describe('hub end to end', () => {
                 }
             }
         });
-        const sender = await connectClient();
+        const sender = await connectClient({ clientId: SENDING_MACHINE });
         const entries = [
             { dt: '2026-01-01T12:00:00.000Z', type: 'event', event: 'first' },
             { dt: '2026-01-01T12:00:01.000Z', type: 'event', event: 'second' }
@@ -238,11 +258,43 @@ describe('hub end to end', () => {
                 }
             }
         });
-        const sender = await connectClient();
+        const sender = await connectClient({ clientId: SENDING_MACHINE });
         sender.uplink('ipc', JSON.stringify({ type: 'Ping' }));
         sender.uplink('ipc', JSON.stringify({ type: 'VRCEvent', dt: '2026-01-01T12:00:00.000Z' }));
         await vi.waitFor(() => expect(received).toHaveLength(1));
         expect(JSON.parse(received[0]).type).toBe('VRCEvent');
+    });
+
+    it('changes its game state only after the game log that arrived before it', async () => {
+        const sender = await connectClient({ clientId: SENDING_MACHINE });
+        sender.uplink('game-state', { isGameRunning: true, isSteamVRRunning: false });
+        await vi.waitFor(() => expect(hub.stores.game.isGameRunning).toBe(true));
+
+        let release;
+        const held = new Promise((resolve) => {
+            release = resolve;
+        });
+        const order = [];
+        const addGameLogEvent = vi.spyOn(hub.stores.gameLog, 'addGameLogEvent').mockImplementation(async () => {
+            order.push('line');
+            await held;
+            order.push(`line done, running ${hub.stores.game.isGameRunning}`);
+        });
+        try {
+            // The lines from before the game stopped, then the stop.
+            sender.uplink('gamelog-raw', ['["location"]']);
+            await vi.waitFor(() => expect(order).toEqual(['line']));
+            sender.uplink('game-state', { isGameRunning: false, isSteamVRRunning: false });
+            await vi.waitFor(() => expect(hub.registry.aggregate().isGameRunning).toBe(false));
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            expect(hub.stores.game.isGameRunning).toBe(true);
+
+            release();
+            await vi.waitFor(() => expect(hub.stores.game.isGameRunning).toBe(false));
+            expect(order).toEqual(['line', 'line done, running true']);
+        } finally {
+            addGameLogEvent.mockRestore();
+        }
     });
 
     it('applies a setting a client changed without a restart', async () => {
@@ -258,6 +310,23 @@ describe('hub end to end', () => {
         ]);
         await vi.waitFor(() => expect(hub.stores.generalSettings.logResourceLoad).toBe(false));
         expect(hub.configSync.stats.applied).toBeGreaterThanOrEqual(1);
+    });
+
+    it('tells the other clients which setting a client wrote, and not the writer', async () => {
+        const heard = { writer: [], other: [] };
+        const onEventFor = (who) => (event, data) => {
+            if (event === EventType.CONFIG) {
+                heard[who].push(data);
+            }
+        };
+        const writer = await connectClient({ onEvent: onEventFor('writer') });
+        await connectClient({ onEvent: onEventFor('other') });
+        await writer.call('SQLite', 'ExecuteNonQuery', [
+            'INSERT OR REPLACE INTO configs (key, value) VALUES (@key, @value)',
+            { '@key': 'config:vrcx_localfavoritefriendsgroups', '@value': '["local:G"]' }
+        ]);
+        await vi.waitFor(() => expect(heard.other).toEqual([{ key: 'config:vrcx_localfavoritefriendsgroups' }]));
+        expect(heard.writer).toEqual([]);
     });
 
     it('serialises client transactions on the one connection', async () => {
@@ -277,5 +346,32 @@ describe('hub end to end', () => {
         });
         clients.push(bad);
         await expect(bad.connect()).rejects.toThrow(/rejected the connection/i);
+    });
+
+    // Last: it stops the Hub.
+    it('acknowledges what it was still handling when it stops, before the link closes', async () => {
+        const handled = [];
+        const sender = await connectClient({
+            clientId: SENDING_MACHINE,
+            onUplinkHandled: (kind) => handled.push(kind)
+        });
+        let release;
+        const held = new Promise((resolve) => {
+            release = resolve;
+        });
+        const addGameLogEvent = vi.spyOn(hub.stores.gameLog, 'addGameLogEvent').mockImplementation(() => held);
+        try {
+            sender.uplink('gamelog-raw', ['["location"]']);
+            await vi.waitFor(() => expect(addGameLogEvent).toHaveBeenCalled());
+            const stopped = hub.stop();
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            release();
+            await stopped;
+            // Without it the client would send it again to the next Hub,
+            // which would handle it a second time.
+            await vi.waitFor(() => expect(handled).toEqual(['gamelog-raw']));
+        } finally {
+            addGameLogEvent.mockRestore();
+        }
     });
 });

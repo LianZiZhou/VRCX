@@ -14,6 +14,7 @@ import { watch } from 'vue';
 import { createHubServer } from './wsServer.js';
 import { createAdminHandler } from './adminHandler.js';
 import { createConfigSync } from './configSync.js';
+import { copyDatabaseInChild } from './databaseCopy.js';
 import { createGameStateRegistry } from './gameStateRegistry.js';
 import { createInteropHandler } from './interopHandler.js';
 import { createNativeBridge, shutdownNativeBridge } from './nativeBridge.js';
@@ -44,8 +45,10 @@ import { setPipelineObserver } from '../shared/pipelineRelay.js';
 import { startHubCore, startHubRuntime } from '../bootstrap/core.js';
 import { UplinkKind } from '../client/uplink.js';
 import { withRequestCoalescing } from './requestCoalescer.js';
-import { createOrderedQueue, replayGameLogBacklog } from '../shared/gameLogReplay.js';
+import { createOrderedQueue, replayGameLogBacklog, replayGameLogLines } from '../shared/gameLogReplay.js';
 import { createProfileWatch } from './profileWatch.js';
+import { createFriendListRetry } from './friendListRetry.js';
+import { createSessionBroadcast } from './sessionBroadcast.js';
 import { observeHubWrites } from '../client/databaseGuard.js';
 import { addGameLogEntry, tryLoadPlayerList } from '../../coordinators/gameLogCoordinator';
 import { runInitFriendsListFlow } from '../../coordinators/friendSyncCoordinator';
@@ -85,9 +88,8 @@ function bindNatives(natives) {
     }
 }
 
-/** The first retry of a friend list that failed on a working session, and the longest gap. */
-const FRIEND_RETRY_MIN_MS = 5000;
-const FRIEND_RETRY_MAX_MS = 120000;
+/** How long a shutdown waits for the game log queue; a long backlog is sent again rather than waited out. */
+const STOP_DRAIN_MS = 10000;
 
 /**
  * @param {{ argv?: string[], rootDir?: string, startRuntime?: boolean,
@@ -222,28 +224,11 @@ export async function runHub(options = {}) {
     // The friend list failed to load on a session that still works, and the
     // sign-out upstream would have done was declined: load it again, backing
     // off, until it loads or the Hub is signed out for real.
-    let friendRetryTimer = null;
-    let friendRetryDelay = FRIEND_RETRY_MIN_MS;
-    const retryFriendList = () => {
-        if (friendRetryTimer) {
-            return;
-        }
-        friendRetryTimer = setTimeout(async () => {
-            friendRetryTimer = null;
-            if (!watchState.isLoggedIn || watchState.isFriendsLoaded) {
-                friendRetryDelay = FRIEND_RETRY_MIN_MS;
-                return;
-            }
-            friendRetryDelay = Math.min(friendRetryDelay * 2, FRIEND_RETRY_MAX_MS);
-            log('Loading the friend list again');
-            try {
-                await runInitFriendsListFlow(i18n.global.t);
-            } catch {
-                // It reports its own failure, and may ask to sign out again.
-            }
-        }, friendRetryDelay);
-        friendRetryTimer.unref?.();
-    };
+    const friendListRetry = createFriendListRetry({
+        watchState,
+        load: () => runInitFriendsListFlow(i18n.global.t),
+        log
+    });
 
     // Nobody can answer a dialog on a Hub. Upstream awaits some of them (the
     // primary password before a sign-in), and one that never settled held
@@ -258,7 +243,7 @@ export async function runHub(options = {}) {
         dropSession: () => natives.WebApi.ClearCookies(),
         log,
         primaryPasswordEnabled: () => stores.advancedSettings?.enablePrimaryPassword === true,
-        onSignOutDeclined: () => retryFriendList(),
+        onSignOutDeclined: () => friendListRetry.retry(),
         isSignedIn: () => watchState.isLoggedIn === true,
         // A user from auth/user, and data from outside it: auth/user alone
         // once answered while everything else said "Missing Credentials".
@@ -291,14 +276,25 @@ export async function runHub(options = {}) {
     log(`Data core up: ${Object.keys(stores).length} stores`);
 
     // --- transport --------------------------------------------------------
-    /** @type {Map<string, object>} clientId -> that client's view of SQLite */
-    const clientSqliteViews = new Map();
+    /**
+     * A view per link, owned by the clientId: the lease follows the client
+     * across a reconnect (onConnect abandons it), but a statement left waiting
+     * by a link that closed is refused rather than run.
+     *
+     * @type {WeakMap<object, object>} socket -> that link's view of SQLite
+     */
+    const clientSqliteViews = new WeakMap();
+    const anonymousSqlite = sqliteGate.forOwner('anonymous');
     const sqliteForClient = (client) => {
-        const owner = client?.clientId ?? 'anonymous';
-        let view = clientSqliteViews.get(owner);
+        if (!client) {
+            return anonymousSqlite;
+        }
+        let view = clientSqliteViews.get(client);
         if (!view) {
-            view = sqliteGate.forOwner(owner);
-            clientSqliteViews.set(owner, view);
+            view = sqliteGate.forOwner(client.clientId ?? 'anonymous', {
+                live: () => server.clientList.includes(client)
+            });
+            clientSqliteViews.set(client, view);
         }
         return view;
     };
@@ -309,7 +305,11 @@ export async function runHub(options = {}) {
         configRepository,
         log,
         verbose: config.verbose,
-        onSignInHint: () => signInWake()
+        onSignInHint: () => signInWake(),
+        // The other clients' stores hold what they read at boot; see client/configFollow.js.
+        onClientWrite: (key, writer) => {
+            server.broadcast(EventType.CONFIG, { key }, { except: writer ?? undefined }).catch(() => {});
+        }
     });
 
     const interop = createInteropHandler({ SQLite: nativeSQLite, WebApi: natives.WebApi }, { sqliteForClient });
@@ -318,6 +318,7 @@ export async function runHub(options = {}) {
     const clientSessionPolicy = createClientSessionPolicy({
         lock: sessionLock,
         hubSignedIn: () => watchState.isLoggedIn === true,
+        gate: signInGate,
         dropSession: () => natives.WebApi.ClearCookies(),
         // Checks first, and is braked: a mirror's 401 cannot start a storm.
         onUnauthorized: () => {
@@ -354,7 +355,7 @@ export async function runHub(options = {}) {
             log(`call ${className}.${method} from ${client?.clientName ?? '?'}`);
         }
         if (className === 'SQLite' && (method === 'ExecuteNonQuery' || method === 'ExecuteInsert')) {
-            configSync.observe(args?.[0], args?.[1] ?? null);
+            configSync.observe(args?.[0], args?.[1] ?? null, client);
         }
         const result = await sessionCaller.run(client?.clientName ?? 'a client', () =>
             clientSessionPolicy(className, method, args, client, (callArgs) =>
@@ -409,12 +410,9 @@ export async function runHub(options = {}) {
                           const json = await adminSqlite.ExecuteJson(sql, null);
                           return json ? JSON.parse(json) : [];
                       }, statSync(databasePath).size),
-                  // A consistent, self-contained copy. It holds the database
-                  // for as long as it takes, which is the price of not opening
-                  // the file a second time from this process.
-                  copyTo: async (destPath) => {
-                      await adminSqlite.ExecuteNonQuery('VACUUM INTO @path', new Map([['@path', destPath]]));
-                  }
+                  // A consistent, self-contained copy, made by another process
+                  // so this one keeps answering meanwhile; see databaseCopy.js.
+                  copyTo: (destPath) => copyDatabaseInChild(databasePath, destPath)
               }
     });
 
@@ -439,7 +437,12 @@ export async function runHub(options = {}) {
 
     registry.onChange((state) => {
         log(`Game state: ${state.isGameRunning ? 'running' : 'stopped'} (SteamVR ${state.isSteamVRRunning})`);
-        applyAggregateGameState(state).catch((err) => log('Failed to apply game state', err));
+        // Behind the game log that arrived before it: a `stopped` must not
+        // close the instance ahead of the lines that left it, and a `running`
+        // must not rebuild the player list while a `location` is being set.
+        inGameLogOrder('game state', () =>
+            applyAggregateGameState(state).catch((err) => log('Failed to apply game state', err))
+        );
     });
 
     /**
@@ -472,8 +475,8 @@ export async function runHub(options = {}) {
     // signed back in. The cookies themselves stay here: clients once kept a
     // copy for the offline fallback, but VRChat revokes a session token that
     // a second client uses, and theirs was used for every notification
-    // avatar. The fingerprint still follows the jar, by hash.
-    let lastSessionFingerprint = null;
+    // avatar. The fingerprint still follows the jar, by hash. See
+    // server/sessionBroadcast.js.
 
     /** @returns {Promise<{ fingerprint: string, session: object }>} */
     async function currentSession() {
@@ -490,35 +493,6 @@ export async function runHub(options = {}) {
                 displayName: stores.user.currentUser?.displayName ?? null
             }
         };
-    }
-
-    async function broadcastSessionIfChanged() {
-        if (!server.clientCount) {
-            return;
-        }
-        try {
-            const { fingerprint, session } = await currentSession();
-            if (fingerprint === lastSessionFingerprint) {
-                return;
-            }
-            lastSessionFingerprint = fingerprint;
-            await server.broadcast(EventType.SESSION, session);
-        } catch (err) {
-            log('Failed to broadcast session state', err);
-        }
-    }
-
-    /**
-     * @param {object} client
-     */
-    async function sendSessionTo(client) {
-        try {
-            const { fingerprint, session } = await currentSession();
-            lastSessionFingerprint = fingerprint;
-            await server.sendTo(client, EventType.SESSION, session);
-        } catch (err) {
-            log('Failed to send session state to a client', err);
-        }
     }
 
     const server = createHubServer({
@@ -548,7 +522,7 @@ export async function runHub(options = {}) {
             registry.attach(client.clientId, client.clientName);
             client.uplinkStats = { gamelog: 0, backlog: 0, ipc: 0, gameState: 0, lastAt: 0 };
             if (stores.user.currentUser?.id) {
-                sendSessionTo(client);
+                sessionBroadcast.sendTo(client);
             }
             broadcastHubState();
         },
@@ -558,23 +532,27 @@ export async function runHub(options = {}) {
             // close late; that client has not gone anywhere.
             if (!server.clientList.some((other) => other.clientId === client.clientId)) {
                 registry.detach(client.clientId);
-                clientSqliteViews.delete(client.clientId);
                 sqliteGate.abandon(client.clientId).catch(() => {});
             }
             broadcastHubState();
         },
         onAdmin: handleAdmin
     });
+    const sessionBroadcast = createSessionBroadcast({ server, event: EventType.SESSION, currentSession, log });
 
     /**
      * Local-machine data from a client. The Hub processes it exactly once,
-     * which writes the rows, then echoes it to every client (including the
-     * sender) so their in-memory stores update. Clients have derived writes
-     * suppressed, so the echo costs nothing in the database.
+     * which writes the rows, then echoes it to every other client so their
+     * in-memory stores update. Clients have derived writes suppressed, so the
+     * echo costs nothing in the database. The sender is not echoed to: it
+     * handles its own copy when the uplink is acknowledged, which is once the
+     * returned work has settled (`server/wsServer.js`). An echo sent while
+     * its link was down was lost to it for good.
      *
      * @param {string} kind
      * @param {any} data
      * @param {object} client - the socket it came from
+     * @returns {Promise<void> | undefined} the queued work, for the acknowledgement
      */
     function handleUplink(kind, data, client) {
         const stats = client.uplinkStats;
@@ -587,36 +565,32 @@ export async function runHub(options = {}) {
                     if (stats) {
                         stats.gamelog += data?.length ?? 0;
                     }
-                    inGameLogOrder(kind, async () => {
-                        // As upstream's Linux poll does with one batch.
-                        await Promise.all((data ?? []).map((line) => stores.gameLog.addGameLogEvent(line)));
-                        await server.broadcast(EventType.GAMELOG, data);
+                    return inGameLogOrder(kind, async () => {
+                        await replayGameLogLines(data, (line) => stores.gameLog.addGameLogEvent(line));
+                        await server.broadcast(EventType.GAMELOG, data, { exceptClientId: client.clientId });
                     });
-                    break;
 
                 case UplinkKind.GAME_LOG_BACKLOG:
                     if (stats) {
                         stats.backlog += data?.length ?? 0;
                     }
-                    inGameLogOrder(kind, async () => {
+                    return inGameLogOrder(kind, async () => {
                         await replayGameLogBacklog(Array.isArray(data) ? data : [], addGameLogEntry);
-                        await server.broadcast(EventType.GAMELOG_BACKLOG, data);
+                        await server.broadcast(EventType.GAMELOG_BACKLOG, data, { exceptClientId: client.clientId });
                     });
-                    break;
 
                 case UplinkKind.IPC:
                     if (stats) {
                         stats.ipc += 1;
                     }
-                    inGameLogOrder(kind, async () => {
+                    return inGameLogOrder(kind, async () => {
                         await stores.vrcx.ipcEvent(data);
                         // `Ping`, `MsgPing` and `Event7List` are processed on the
                         // sender as well as here; echoing them would double that.
                         if (isEchoedIpc(data)) {
-                            await server.broadcast(EventType.IPC, data);
+                            await server.broadcast(EventType.IPC, data, { exceptClientId: client.clientId });
                         }
                     });
-                    break;
 
                 case UplinkKind.GAME_STATE:
                     if (stats) {
@@ -633,9 +607,9 @@ export async function runHub(options = {}) {
         }
     }
 
-    // Game log lines, the start-up backlog and Photon events are processed
-    // in the order they arrived, each batch finished before the next starts;
-    // see shared/gameLogReplay.js.
+    // Game log lines, the start-up backlog, Photon events and game state
+    // changes are processed in the order they arrived, each finished before
+    // the next starts; see shared/gameLogReplay.js.
     const inGameLogOrder = createOrderedQueue((kind, err) => log(`Failed to handle uplink "${kind}"`, err));
 
     // Relay every VRChat pipeline message to the connected clients.
@@ -660,7 +634,7 @@ export async function runHub(options = {}) {
     );
 
     const sessionTimer = setInterval(() => {
-        broadcastSessionIfChanged().catch(() => {});
+        sessionBroadcast.broadcastIfChanged().catch(() => {});
     }, 15000);
     sessionTimer.unref?.();
 
@@ -754,12 +728,25 @@ export async function runHub(options = {}) {
         log('Shutting down');
         shutdown.abort();
         clearInterval(sessionTimer);
-        clearTimeout(friendRetryTimer);
+        friendListRetry.dispose();
         stopPipelineWatch();
         setPipelineObserver(null);
         observeHubWrites(null);
         profileWatch.dispose();
         registry.dispose();
+        // Let what was taken finish while its senders are still attached, so
+        // it is written and acknowledged rather than half done. What is not
+        // finished in time is not acknowledged, and is sent again to the next
+        // Hub. The acknowledgements go out after the work, so they are waited
+        // for too; a socket closed first would drop them.
+        let drainTimer;
+        await Promise.race([
+            inGameLogOrder.drain().then(() => server.flushAcks()),
+            new Promise((resolve) => {
+                drainTimer = setTimeout(resolve, STOP_DRAIN_MS);
+            })
+        ]);
+        clearTimeout(drainTimer);
         await server.stop();
         await status.stop();
         app.unmount();

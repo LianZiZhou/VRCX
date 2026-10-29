@@ -343,6 +343,21 @@ export function createAdminHandler(options) {
         const id = randomUUID();
         const dir = join(configDir, BACKUPS_DIR, `${SNAPSHOT_PREFIX}${id}`);
         mkdirSync(dir, { recursive: true });
+        try {
+            return await fillSnapshot(id, dir);
+        } catch (err) {
+            // Nobody will read or end it, and a retry would add another copy.
+            rmSync(dir, { recursive: true, force: true });
+            throw err;
+        }
+    }
+
+    /**
+     * @param {string} id
+     * @param {string} dir - the snapshot's own, empty directory
+     * @returns {Promise<{ id: string, manifest: object }>}
+     */
+    async function fillSnapshot(id, dir) {
         const files = new Map();
 
         const databaseCopy = join(dir, DATABASE_FILE);

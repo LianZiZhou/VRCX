@@ -230,8 +230,10 @@ export async function snapshotDatabase(sourcePath, destPath, options = {}) {
             // Everything in one step. A backup in several steps starts over
             // whenever another connection writes in between, so a busy
             // database never finished; one step is one read transaction,
-            // which under WAL does not hold a writer up.
-            rate: -1,
+            // which under WAL does not hold a writer up. SQLite's own "all
+            // pages" is -1, but newer Node (24.21) refuses anything but a
+            // positive integer, so ask for more pages than any file has.
+            rate: 2147483647,
             // Called between steps only, so a database that fits in one step
             // reports nothing here; the completion call below covers it.
             progress: ({ totalPages, remainingPages }) => {

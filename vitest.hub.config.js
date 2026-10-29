@@ -37,6 +37,10 @@ export default defineConfig({
             { find: /^(?:\.\.\/)+plugins\/router$/, replacement: resolve(shims, 'router.js') },
             { find: /^(?:\.\.\/)+localization$/, replacement: resolve(shims, 'localization.js') },
             { find: 'worker-timers', replacement: resolve(shims, 'worker-timers.js') },
+            {
+                find: /^(?:\.\.\/)+workers\/activityWorkerRunner(?:\.js)?$/,
+                replacement: resolve(shims, 'activityWorkerRunner.js')
+            },
             { find: 'vue-sonner', replacement: resolve(shims, 'vue-sonner.js') },
             { find: 'noty', replacement: resolve(shims, 'noty.js') },
             { find: '@', replacement: src }

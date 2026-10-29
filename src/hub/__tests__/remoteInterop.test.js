@@ -242,7 +242,11 @@ describe('remote interop', () => {
         it("never sends cookies to the Hub, and says whether a clear is the person's", async () => {
             const { markSignOutIntent } = await import('../client/sessionGuard.js');
             const localWebApi = createFakeNativeWebApi();
-            const webApi = createRemoteWebApi(transport, localWebApi);
+            // Told before the call goes out, and only for the person's clear.
+            const signOutsSent = [];
+            const webApi = createRemoteWebApi(transport, localWebApi, {
+                onSignOutSent: () => signOutsSent.push(transport.sent.length)
+            });
             const before = transport.sent.length;
 
             // Upstream's relogin restoring the saved cookies: nothing goes out.
@@ -250,8 +254,10 @@ describe('remote interop', () => {
             expect(transport.sent.length).toBe(before);
 
             await webApi.ClearCookies();
+            expect(signOutsSent).toEqual([]);
             markSignOutIntent();
             await webApi.ClearCookies();
+            expect(signOutsSent).toEqual([before + 1]);
             const clears = transport.sent.slice(before).map((wire) => decodeFrame(wire).p);
             expect(clears).toEqual([
                 { c: 'WebApi', m: 'ClearCookies', a: [{ userInitiated: false }] },

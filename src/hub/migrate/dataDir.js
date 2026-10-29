@@ -45,7 +45,8 @@ export const DATABASE_LOCATION_KEY = 'VRCX_DatabaseLocation';
 /**
  * SQLite's sidecar files. A write-ahead log and its index belong to the
  * database they sit beside; leaving them next to a *different* database file
- * would make SQLite replay the wrong log into it.
+ * would make SQLite replay the wrong log into it, and parting them from their
+ * own loses whatever was committed but not yet checkpointed.
  */
 export const DATABASE_SIDECARS = ['-wal', '-shm', '-journal'];
 
@@ -165,39 +166,96 @@ export function timestamp() {
 }
 
 /**
+ * Rename a database file and whichever of its sidecars exist.
+ *
+ * @param {string} from
+ * @param {string} to
+ */
+function moveWithSidecars(from, to) {
+    renameSync(from, to);
+    for (const suffix of DATABASE_SIDECARS) {
+        if (existsSync(`${from}${suffix}`)) {
+            renameSync(`${from}${suffix}`, `${to}${suffix}`);
+        }
+    }
+}
+
+/**
  * Put a new database file in place of the current one.
  *
  * The current file is never deleted: it is moved into `backups/` beside it
- * with a tag saying why, matching what `hub-merge-offline.js` does. Its
- * sidecars are removed rather than moved -- see `DATABASE_SIDECARS` -- and the
- * new file arrives with none, which is correct: a snapshot has already had its
- * log folded in.
+ * with a tag saying why, matching what `hub-merge-offline.js` does, and its
+ * sidecars go with it -- see `DATABASE_SIDECARS`; after an unclean exit the
+ * newest writes are only in its `-wal`. The new file arrives with none, which
+ * is correct: a snapshot has already had its log folded in.
+ *
+ * The new file is put beside the live one under a temporary name before
+ * anything else moves. A rename onto another filesystem fails (EXDEV, or
+ * another drive on Windows) and a copy can stop half-way; done the other way
+ * round, either left no database at all. What remains is a rename within one
+ * directory, and if even that fails the old file is put back.
  *
  * @param {string} databasePath - where the live database lives (or will)
  * @param {string} sourceFile - the file to install
  * @param {{ move?: boolean, tag?: string }} [options] - `move` renames the
- *   source in (same filesystem, atomic); the default copies it
+ *   source in (copied, then removed, across filesystems); the default copies it
  * @returns {{ backupPath: string | null }}
  */
 export function replaceDatabase(databasePath, sourceFile, options = {}) {
     const { move = false, tag = 'replaced' } = options;
-    let backupPath = null;
-
-    if (existsSync(databasePath)) {
-        const backupsDir = join(dirname(databasePath), BACKUPS_DIR);
-        mkdirSync(backupsDir, { recursive: true });
-        backupPath = join(backupsDir, `${basename(databasePath)}.${timestamp()}.${tag}.bak`);
-        renameSync(databasePath, backupPath);
-    }
-    for (const suffix of DATABASE_SIDECARS) {
-        rmSync(`${databasePath}${suffix}`, { force: true });
-    }
-
+    const incoming = `${databasePath}.incoming`;
     mkdirSync(dirname(databasePath), { recursive: true });
-    if (move) {
-        renameSync(sourceFile, databasePath);
-    } else {
-        copyFileSync(sourceFile, databasePath);
+
+    let renamed = false;
+    try {
+        if (move) {
+            try {
+                renameSync(sourceFile, incoming);
+                renamed = true;
+            } catch (err) {
+                if (err?.code !== 'EXDEV') {
+                    throw err;
+                }
+            }
+        }
+        if (!renamed) {
+            copyFileSync(sourceFile, incoming);
+        }
+    } catch (err) {
+        rmSync(incoming, { force: true });
+        throw err;
+    }
+
+    let backupPath = null;
+    try {
+        if (existsSync(databasePath)) {
+            const backupsDir = join(dirname(databasePath), BACKUPS_DIR);
+            mkdirSync(backupsDir, { recursive: true });
+            backupPath = join(backupsDir, `${basename(databasePath)}.${timestamp()}.${tag}.bak`);
+            moveWithSidecars(databasePath, backupPath);
+        }
+        // Sidecars with no database of their own beside them belong to nothing.
+        for (const suffix of DATABASE_SIDECARS) {
+            rmSync(`${databasePath}${suffix}`, { force: true });
+        }
+        renameSync(incoming, databasePath);
+    } catch (err) {
+        try {
+            if (backupPath && existsSync(backupPath) && !existsSync(databasePath)) {
+                moveWithSidecars(backupPath, databasePath);
+            }
+            if (renamed) {
+                renameSync(incoming, sourceFile);
+            } else {
+                rmSync(incoming, { force: true });
+            }
+        } catch {
+            // The first error is the one worth reporting.
+        }
+        throw err;
+    }
+    if (move && !renamed) {
+        rmSync(sourceFile, { force: true });
     }
     return { backupPath };
 }

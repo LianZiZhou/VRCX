@@ -10,7 +10,7 @@
  *     start-hub.sh | .cmd     launcher; cd's to its own directory first
  *     vrcx-hub-migrate.sh | .cmd
  *                             the migration/backup tool; runs from anywhere
- *     main.js, migrate.js, assets/
+ *     main.js, migrate.js, snapshot-child.js, assets/
  *                             the Vite bundle from build-hub.js
  *     node_modules/           ws, happy-dom, node-api-dotnet and friends
  *     dotnet/                 VRCX's .NET assemblies for this RID
@@ -614,6 +614,7 @@ Clients need its contents to connect, so treat it like a password.
 What is in here:
 
     main.js, assets/      the Hub itself
+    snapshot-child.js     the database copy behind each backup, run by main.js
     migrate.js            the migration and backup tool
     node_modules/         its JavaScript dependencies
     dotnet/               VRCX's .NET assemblies, built for ${info.platform}
@@ -838,6 +839,7 @@ function verifyStage(stage, platform, variant, dotnetVersion) {
     const required = [
         'main.js',
         'migrate.js',
+        'snapshot-child.js',
         'package.json',
         'README.txt',
         join('dotnet', `${project.assembly}.cjs`),

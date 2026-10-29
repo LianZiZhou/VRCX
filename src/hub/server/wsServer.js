@@ -64,7 +64,8 @@ const Phase = {
  * @property {string} token - the pre-shared secret; never sent over the wire
  * @property {{ key: string, cert: string }} [tls] - optional TLS on top of the AEAD
  * @property {(className: string, method: string, args: any[], client: object) => Promise<any>} handleCall
- * @property {(kind: string, data: any, client: object) => void} [onUplink]
+ * @property {(kind: string, data: any, client: object) => Promise<unknown> | unknown} [onUplink] - may return
+ *   the work it queued; the uplink is acknowledged once that has settled
  * @property {(client: object) => void} [onConnect] - a client completed the handshake and has been welcomed
  * @property {(client: object) => void} [onDisconnect] - an authenticated client's socket closed
  * @property {(op: string, payload: any, client: object) => Promise<any>} [onAdmin] - `admin` frames;
@@ -114,6 +115,10 @@ export function createHubServer(options) {
     let heartbeat = null;
     /** clientId -> the highest uplink number taken from it */
     const uplinksTaken = new Map();
+    /** clientId -> settles once every uplink taken from it so far has been handled */
+    const uplinksHandled = new Map();
+    /** acknowledgements not sent yet, so a stopping Hub can send them before it closes */
+    const acksOwed = new Set();
 
     /**
      * The one way an attached socket leaves `clients`, so `onDisconnect` runs
@@ -289,9 +294,29 @@ export function createHubServer(options) {
                 // reconnect; some of it may have arrived before the link died.
                 if (number > (uplinksTaken.get(socket.clientId) ?? 0)) {
                     uplinksTaken.set(socket.clientId, number);
-                    onUplink(frame.p?.kind, frame.p?.data, socket);
+                    const work = onUplink(frame.p?.kind, frame.p?.data, socket);
+                    uplinksHandled.set(
+                        socket.clientId,
+                        Promise.all([uplinksHandled.get(socket.clientId), work]).then(
+                            () => {},
+                            () => {}
+                        )
+                    );
                 }
-                await sendSealed(socket, { t: FrameType.UPLINK_ACK, p: { u: number } });
+                // Acknowledged once handled, not on receipt: the client keeps
+                // it until then, so a Hub that stops first is sent it again,
+                // and the client handles its own copy on the acknowledgement
+                // (it is not echoed to). After everything taken before it,
+                // because an acknowledgement covers every lower number. Not
+                // awaited, so a long backlog does not hold up this socket's
+                // calls.
+                const ack = (uplinksHandled.get(socket.clientId) ?? Promise.resolve())
+                    .then(() => sendSealed(socket, { t: FrameType.UPLINK_ACK, p: { u: number } }))
+                    .catch(() => {
+                        // The socket went; the client sends it again on its next link.
+                    });
+                acksOwed.add(ack);
+                ack.then(() => acksOwed.delete(ack));
                 break;
             }
 
@@ -405,6 +430,17 @@ export function createHubServer(options) {
             });
         },
 
+        /**
+         * Settles once every acknowledgement owed so far has been sent, or its
+         * socket went. One for work not yet handled waits for that work, so a
+         * caller bounds it.
+         *
+         * @returns {Promise<void>}
+         */
+        async flushAcks() {
+            await Promise.all(acksOwed);
+        },
+
         /** @returns {Promise<void>} */
         stop() {
             if (heartbeat) {
@@ -450,13 +486,19 @@ export function createHubServer(options) {
          *
          * @param {string} event - one of `EventType`
          * @param {any} payload
-         * @param {{ except?: object }} [opts]
+         * @param {{ except?: object, exceptClientId?: string }} [opts] - `exceptClientId` skips
+         *   every link of that client, old and new
          * @returns {Promise<void>}
          */
         async broadcast(event, payload, opts = {}) {
             const frame = { t: FrameType.EVENT, p: { event, data: payload } };
             await Promise.all(
-                [...clients].filter((socket) => socket !== opts.except).map((socket) => sendSealed(socket, frame))
+                [...clients]
+                    .filter(
+                        (socket) =>
+                            socket !== opts.except && !(opts.exceptClientId && socket.clientId === opts.exceptClientId)
+                    )
+                    .map((socket) => sendSealed(socket, frame))
             );
         },
 

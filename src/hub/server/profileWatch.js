@@ -114,7 +114,12 @@ export function createProfileWatch(options) {
 
     /** @param {string} userId */
     function fetched(userId) {
-        lastFetched.set(userId, now());
+        // Only a friend's entry is ever read. A client fetches the profile of
+        // every stranger who joins its instance, and those stayed for the life
+        // of the process.
+        if (isFriend(userId)) {
+            lastFetched.set(userId, now());
+        }
         queue.delete(userId);
         try {
             Promise.resolve(markFetched(userId)).catch((err) => log('Could not mark a profile as fetched', err));

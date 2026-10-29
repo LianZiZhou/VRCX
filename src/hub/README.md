@@ -208,7 +208,8 @@ client, and stops collection. If you only want to detach this machine, turn off
 `VRCX_HubEnabled` instead. That is the person's own "Log out" only: the sign-outs
 upstream does by itself (the friend list failing to load, `config` answering 403) report on the Hub's session, which the Hub repairs, so on a mirror they
 are skipped and the mirror reloads once the Hub answers `auth/user` again
-(`client/sessionGuard.js`).
+(`client/sessionGuard.js`): at most three times in ten minutes, and past that
+it waits for a slot rather than giving up.
 
 **The VRChat session never leaves the Hub.** VRChat revokes a session token
 that a second client uses: one avatar fetched from a Windows mirror with a
@@ -275,18 +276,23 @@ friendship the pipeline reported is not.
 **Local data goes up, not sideways.** Game log lines, the start-up backlog
 (what VRChat logged while VRCX was closed), Photon events and game-running
 state can only be collected on the machine actually running VRChat. Clients
-uplink them; the Hub processes each once and echoes the result to everyone,
-including the sender. That way there is one writer and one code path. The
+uplink them; the Hub processes each once and echoes the result to every other
+client, and acknowledges it to the sender once it is handled, which is when
+the sender handles its own copy. That way there is one writer and one code
+path, and a sender whose link dropped before the echo does not lose it. The
 uplink hooks sit in the coordinators, because on Windows the C# side calls
 `$pinia.gameLog.addGameLogEvent` directly rather than going through the update
 loop. While the link is down, what a client collects is queued (bounded) and
 sent, in order, when the link is back. What went out on a link that then died
 is kept until the Hub acknowledges it and sent again; the Hub drops what it
-already took. A client pings the Hub and treats a link it has heard nothing
-on for 30 seconds as closed. The Hub processes uplinked data, and a mirror
-the echoes, one batch at a time in arrival order
-(`shared/gameLogReplay.js`). Machine-only IPC — `vrcx://` links, custom
-tags — stays on the machine (`shared/ipcRouting.js`).
+already took. On a reconnect a running game is announced ahead of all of
+that and a stopped one after it, so a fresh Hub does not handle the lines as
+a stopped game's. A client pings the Hub and treats a link it has heard
+nothing on for 30 seconds as closed. The Hub processes uplinked data and game
+state changes, and a mirror the echoes, one batch and one line at a time in
+arrival order (`shared/gameLogReplay.js`); a Hub that is shut down gives what
+it has queued up to 10 seconds to finish. Machine-only IPC — `vrcx://` links,
+custom tags — stays on the machine (`shared/ipcRouting.js`).
 
 **The Hub keeps the bio log.** VRChat no longer sends bios in pipeline
 updates, so upstream logs a bio change when it fetches a public profile and
@@ -320,7 +326,12 @@ store reads `configs` once at construction; the Hub watches the `configs`
 writes that arrive over the link and re-reads the keys that decide what it
 writes (game log on or off, auto status change, the logging toggles), so a
 switch flipped on a mirror takes effect on the Hub without a restart
-(`server/configSync.js`). The status page shows the effective values.
+(`server/configSync.js`). The status page shows the effective values. It also
+tells the other clients which of those keys was written (a `config` event, the
+key and never the value), and they re-read it too (`client/configFollow.js`):
+a setter writes the whole value from the store's copy, so a mirror still
+holding what it read at boot undid a change made on another machine. Keys
+outside that table are still read once, at boot.
 
 **Schema is Hub-owned.** Migrations and `PRAGMA optimize` run only on the Hub.
 C# holds a single SQLite connection behind one lock, so several clients
@@ -329,7 +340,9 @@ compares schema versions and refuses to attach on a mismatch rather than
 writing malformed rows. On that one connection, `BEGIN … COMMIT` sequences
 from different processes would interleave, so the Hub leases the connection to
 whoever began a transaction until they end it (`server/sqliteGate.js`), and
-rolls back a lease nobody released after 30 seconds.
+rolls back a lease nobody released after 30 seconds; the rest of a transaction
+rolled back that way is refused rather than autocommitted, and a statement
+whose link closed while it waited is never run.
 
 **Rate limits.** Every client runs its own update loop and its own pipeline
 handling, so one event can make N clients fetch the same resource on one shared
@@ -402,10 +415,11 @@ Authorization header is not in the URL) with a plain GET of `auth/user`.
 
 Clients cannot touch the session: `GetCookies` hands them only the device
 cookie, `SetCookies` is refused, `ClearCookies` goes through only for the
-person's own "Log out" (marked by `client/sessionGuard.js`), and a client's
-password sign-in is answered with the Hub's session while the Hub is signed
-in. A mirror on the login page while the Hub is signed in takes over the
-Hub's session by itself; there is nothing to sign in to.
+person's own "Log out" (marked by `client/sessionGuard.js` once they
+confirm), and a client's password sign-in is answered with the Hub's session
+while the Hub is signed in. A mirror on the login page while the Hub is signed in takes over the
+Hub's session by itself, except while the person's own Log out is under way;
+there is nothing to sign in to.
 
 **Staying signed in.** Upstream's answer to a dead session is the login
 dialog: a 401 triggers an automatic re-login, and after three of those in an
@@ -416,15 +430,28 @@ out later -- VRChat invalidated the cookie, upstream's guard gave up -- the same
 loop signs back in from the saved credentials, since upstream's logout flow
 drops `lastUserLoggedIn` and the cookies but keeps the saved login; the
 back-off stands in for the three-per-hour rule. A Hub that signs itself out
-writes `VRCX_hubResumeUser` to the shared `configs` table and clears it once
-back in, so a restart in between still knows whom to resume, while a person
-signing out from a client (which never sets it) stays signed out. The VRChat
+(or starts up with a stored session, which a failed re-login erases) writes
+`VRCX_hubResumeUser` to the shared `configs` table and clears it once back
+in, so a restart in between still knows whom to resume. A person signing out
+from a client sets `VRCX_hubSignedOutByPerson` instead, and the Hub stays
+signed out, restarts included, until someone signs in from a client.
+`lastUserLoggedIn` decides neither: a mirror that stays signed in writes it
+again from its update loop. Whether a client signed in is counted from the
+sign-ins themselves (`server/signInAuthority.js`). The hourly brake counts
+only sign-ins VRChat answered, and after a session check VRChat would not
+answer (a 429, a 5xx) the next one waits, backing off from 15 s. The VRChat
 pipeline socket is watched too: `services/websocket.js` now retries a failed
 token fetch (upstream gave up after one, and a network blip that outlasted its
 five-second close-retry left the pipeline down until the hourly friends refresh
 or a click on it), and the Hub's watchdog calls `reconnectWebSocket()` when the
 socket has been down for 90 s while signed in, for the cases that retry cannot
-see: a socket that never opens, or a token response that was not `ok`.
+see: a socket that never opens, or a token response that was not `ok`. A
+reconnect after a close backs off from 5 s to 5 min while sockets keep dropping
+(upstream's fixed five seconds reopened, and refreshed every friend, around the
+clock when VRChat kept dropping them), the watchdog standing down while it
+waits, and the Hub's sockets use TCP keep-alive as Chromium's do, so a link that
+died silently closes within a minute instead of looking connected until the
+hourly refresh.
 
 **Data written offline diverges.** A client running standalone writes to its own
 local database, and nothing merges that back on its own. To fold it in, copy the
@@ -535,8 +562,11 @@ vrcx-hub-migrate restore --from=<backup> --to=/var/lib/vrcx-hub --with-token   #
 vrcx-hub-migrate migrate --from=<backup> --hub=<addr>         # onto a running Hub
 ```
 
-`restore` keeps whatever it replaces in `backups/` beside the database, as does
-the Hub when it applies an import. `info` shows what a data directory or backup
+`restore` keeps whatever it replaces in `backups/` beside the database, with its
+`-wal` and `-shm`, as does the Hub when it applies an import. The new file is
+put beside the database before the old one moves, so a database on another
+drive (`VRCX_DatabaseLocation`) or a full disk never leaves none; an import
+the Hub cannot put in place is set aside and the Hub starts on the old one. `info` shows what a data directory or backup
 holds and, given `--hub`, what the Hub is running:
 
 ```bash
@@ -568,7 +598,11 @@ before anything opens the database, and `RESTART_EXIT_CODE` in
 
 Snapshots use Node's built-in `node:sqlite` (`migrate/snapshot.js`), loaded
 lazily and only there. It is what allows a backup of a running VRCX and a
-snapshot of a collecting Hub without stopping either.
+snapshot of a collecting Hub without stopping either. The Hub takes its own in
+a child process (`snapshot-child.js` beside `main.js`; `server/databaseCopy.js`):
+in the Hub's process it would be a second SQLite on an open file, and through
+the .NET connection one synchronous call that stops the Hub, links and all, for
+as long as the copy takes.
 
 ---
 
@@ -601,7 +635,7 @@ each a small guarded block marked `// [hub]`:
 | `src/coordinators/userEventCoordinator.js` | keep the GPS for the first stop after coming online while traveling                        |
 | `src/services/database/index.js`           | wrap the export in the suppression proxy                                                   |
 | `src/services/request.js`                  | report an Error's message, not `{}`; 401 is the Hub's                                      |
-| `src/services/websocket.js`                | relay pipeline messages; mirrors do not connect; retry a failed token fetch                |
+| `src/services/websocket.js`                | relay pipeline messages; mirrors do not connect; back off token and reconnect retries      |
 | `src/stores/updateLoop.js`                 | gate timers by mode: no Discord on the Hub, no status change or cache eviction on a mirror |
 | `src/stores/vrcx.js`                       | Hub owns the schema; uplink Photon events before login too                                 |
 | `src/stores/vrcxUpdater.js`                | never auto-update to upstream's build, which would replace the fork                        |

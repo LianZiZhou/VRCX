@@ -41,6 +41,8 @@
  *     password; once someone answers it, the Hub resumes that session.
  */
 
+import { sessionCaller } from './sessionAudit.js';
+
 /** A pending second factor older than this no longer holds off a password sign-in. */
 export const SECOND_FACTOR_WAIT_MS = 10 * 60 * 1000;
 
@@ -55,6 +57,15 @@ export const SESSION_CHECK_TTL_MS = 10 * 1000;
  */
 export const MAX_SIGN_INS_PER_HOUR = 3;
 export const MIN_SIGN_IN_GAP_MS = 60 * 1000;
+
+/**
+ * After VRChat would not say whether the session works (a 429, a 5xx, no
+ * connection), the next check waits this long, doubling up to the cap. Every
+ * 401 used to ask again at once, at an `auth/user` that was already being
+ * rate-limited.
+ */
+export const UNDECIDED_RECHECK_MIN_MS = 15 * 1000;
+export const UNDECIDED_RECHECK_MAX_MS = 5 * 60 * 1000;
 
 /** How long a jar clear waits for the requests in flight before going ahead anyway. */
 export const DRAIN_TIMEOUT_MS = 15 * 1000;
@@ -152,7 +163,20 @@ export function createSignInGate(options = {}) {
     let secondFactorSince = null;
     let answeredSinceSignIn = false;
     let signedOutByPerson = false;
+    let signIns = 0;
     const answeredListeners = new Set();
+    const signedOutListeners = new Set();
+
+    /** @param {boolean} value */
+    const setSignedOutByPerson = (value) => {
+        if (signedOutByPerson === value) {
+            return;
+        }
+        signedOutByPerson = value;
+        for (const listener of signedOutListeners) {
+            listener(value);
+        }
+    };
 
     return {
         /**
@@ -163,10 +187,14 @@ export function createSignInGate(options = {}) {
             if (kind === 'sign-in' && outcome.status === 200) {
                 secondFactorSince = outcome.secondFactor.length > 0 ? now() : null;
                 answeredSinceSignIn = false;
-                signedOutByPerson = false;
+                if (outcome.secondFactor.length === 0) {
+                    signIns += 1;
+                }
+                setSignedOutByPerson(false);
             } else if (kind === 'two-factor verification' && outcome.status === 200 && !outcome.unverified) {
                 secondFactorSince = null;
                 answeredSinceSignIn = true;
+                signIns += 1;
                 for (const listener of answeredListeners) {
                     listener();
                 }
@@ -180,15 +208,27 @@ export function createSignInGate(options = {}) {
         secondFactorAnswered() {
             return answeredSinceSignIn;
         },
+        /**
+         * How many sign-ins, by anyone, have left a usable session in the jar:
+         * a password sign-in VRChat answered with a user, or an answered second
+         * factor. It changes exactly when the jar gets a new session, which
+         * `lastUserLoggedIn` does not tell: every mirror that stays signed in
+         * writes it again from its update loop, with no sign-in behind it.
+         *
+         * @returns {number}
+         */
+        signInCount() {
+            return signIns;
+        },
         /** The Hub is signed in, or its session checked out; whatever was pending is settled. */
         settled() {
             secondFactorSince = null;
             answeredSinceSignIn = false;
-            signedOutByPerson = false;
+            setSignedOutByPerson(false);
         },
         /** Someone signed the Hub out from a client; it stays out until someone signs in. */
         noteSignOutByPerson() {
-            signedOutByPerson = true;
+            setSignedOutByPerson(true);
         },
         /** @returns {boolean} whether the Hub was signed out on purpose and nobody has signed in since */
         signedOutByPerson() {
@@ -198,6 +238,14 @@ export function createSignInGate(options = {}) {
         onAnswered(listener) {
             answeredListeners.add(listener);
             return () => answeredListeners.delete(listener);
+        },
+        /**
+         * @param {(signedOut: boolean) => void} listener - told whenever `signedOutByPerson()` changes,
+         *   so the session keeper can keep it across a restart
+         */
+        onSignedOutByPerson(listener) {
+            signedOutListeners.add(listener);
+            return () => signedOutListeners.delete(listener);
         }
     };
 }
@@ -381,8 +429,10 @@ export function governSignIn(auth, options) {
         isSignedIn = () => true,
         now = Date.now
     } = options;
-    /** @type {number[]} when the Hub signed in with the password */
+    /** @type {number[]} when the Hub signed in with the password, and VRChat answered */
     const signIns = [];
+    /** When the Hub last tried, answered or not: the minute's gap counts every try. */
+    let lastAttemptAt = -Infinity;
 
     /**
      * A password sign-in by the Hub, if the brake allows one. Called under
@@ -393,6 +443,11 @@ export function governSignIn(auth, options) {
      * the next request is "Missing Credentials" again -- every storm since
      * 2026-10-05 had that shape, and the only sign-ins that held came straight
      * after a sign-out had emptied the jar.
+     *
+     * The hourly brake is for sign-ins VRChat answered. One that never got an
+     * answer (no connection, a 5xx; `getConfig` comes first and is often what
+     * failed) is given back, or a short outage spent all three and kept the
+     * Hub signed out for the rest of the hour. A 429 is an answer and counts.
      *
      * @param {any} user - a saved login
      * @param {any} reloginOptions
@@ -408,15 +463,25 @@ export function governSignIn(auth, options) {
             );
             return false;
         }
-        if (recent.length > 0 && now() - recent.at(-1) < MIN_SIGN_IN_GAP_MS) {
+        if (now() - lastAttemptAt < MIN_SIGN_IN_GAP_MS) {
             log('Not signing in again yet: the last password sign-in was less than a minute ago');
             return false;
         }
-        signIns.push(now());
+        const at = now();
+        signIns.push(at);
+        lastAttemptAt = at;
         verifiedAt = -Infinity;
+        undecided.clear();
         await dropSession();
         try {
             await relogin(withoutSavedCookies(user), reloginOptions);
+        } catch (err) {
+            const status = Number(err?.status);
+            if (status === 0 || status === -1 || status >= 500) {
+                signIns.splice(signIns.indexOf(at), 1);
+                log(`The password sign-in got no answer from VRChat (${status}); not counting it against the brake`);
+            }
+            throw err;
         } finally {
             // relogin's failure path signs out, which clears the jar.
             await settled();
@@ -430,12 +495,33 @@ export function governSignIn(auth, options) {
     let signOutInFlight = null;
     let verifiedAt = -Infinity;
 
+    /** The back-off after a check VRChat would not answer; see UNDECIDED_RECHECK_MIN_MS. */
+    const undecided = {
+        until: -Infinity,
+        delay: 0,
+        /** @returns {boolean} whether the last check could not tell, too recently to ask again */
+        held() {
+            return now() < this.until;
+        },
+        noteUnknown() {
+            this.delay = Math.min(this.delay ? this.delay * 2 : UNDECIDED_RECHECK_MIN_MS, UNDECIDED_RECHECK_MAX_MS);
+            this.until = now() + this.delay;
+        },
+        clear() {
+            this.until = -Infinity;
+            this.delay = 0;
+        }
+    };
+
     /**
      * Whether the jar's session still works: `'yes'`, `'no'`, or `'unknown'`
      * when VRChat or the network did not give a straight answer (no
      * connection, a 5xx, a 429). Only a `'no'` ends a session. A blip used to
      * count as "gone", and an outage then signed out a session that was fine
      * and spent the password sign-ins on it.
+     *
+     * Callers look at `undecided.held()` first: while it holds, there is
+     * nothing new to ask.
      *
      * @returns {Promise<'yes' | 'no' | 'unknown'>}
      */
@@ -449,6 +535,11 @@ export function governSignIn(auth, options) {
             state = answer === true ? 'yes' : answer === false ? 'no' : (answer ?? 'unknown');
         } catch {
             // Could not tell.
+        }
+        if (state === 'unknown') {
+            undecided.noteUnknown();
+        } else {
+            undecided.clear();
         }
         if (state === 'yes') {
             verifiedAt = now();
@@ -481,6 +572,12 @@ export function governSignIn(auth, options) {
         if (!userId) {
             // Signed out already (upstream's sign-out empties it): the
             // session keeper takes it from here.
+            return true;
+        }
+        if (gate.signedOutByPerson?.()) {
+            // `lastUserLoggedIn` can be back without anyone signing in: a
+            // mirror that stays signed in writes it again from its update loop.
+            log('Not signing in again: a person signed the Hub out, and nobody has signed in since');
             return true;
         }
         if (primaryPasswordEnabled()) {
@@ -531,6 +628,10 @@ export function governSignIn(auth, options) {
                     log('Not signing in again: VRChat is waiting for a second factor, which a client has to enter');
                     return;
                 }
+                if (undecided.held()) {
+                    // Said so when it asked; a 401 burst asks again only after the back-off.
+                    return;
+                }
                 const state = await sessionState();
                 if (state === 'yes') {
                     log(
@@ -563,6 +664,10 @@ export function governSignIn(auth, options) {
         }
         signOutInFlight = lock
             .run(async () => {
+                if (undecided.held()) {
+                    onSignOutDeclined();
+                    return;
+                }
                 const state = await sessionState();
                 if (state !== 'no') {
                     log(
@@ -614,6 +719,7 @@ export function governSignIn(auth, options) {
             lock.run(async () => {
                 gate.noteSignOutByPerson?.();
                 verifiedAt = -Infinity;
+                undecided.clear();
                 await handleLogoutEvent();
                 await settled();
             })
@@ -651,11 +757,19 @@ export function clientRequestOptions(method, args) {
  *   automatic sign-out on the client, and the session is the Hub's to repair.
  * - A password sign-in from a client is served with the current session while
  *   the Hub is signed in (the Authorization header is dropped), and otherwise
- *   runs under the session lock, as does a two-factor verification.
+ *   runs under the session lock, as does a two-factor verification. Whether
+ *   the Hub is signed in is asked again once the lock is free: a sign-in that
+ *   finished while the client waited is used, not cleared for another one.
+ * - What the Hub does about a client's call -- checking its session after a
+ *   401, signing out for the person -- runs outside that client's
+ *   `sessionCaller` context. Inside it, the Hub's own re-login and every timer
+ *   and request it started were logged as the client's.
  *
  * @param {object} options
  * @param {ReturnType<typeof createSessionLock>} options.lock
  * @param {() => boolean} options.hubSignedIn
+ * @param {{ signInCount: () => number }} [options.gate] - tells a sign-in that finished while a client
+ *   waited for the lock; `watchState.isLoggedIn` turns true only a while after it
  * @param {(message: string) => void} options.log
  * @param {() => Promise<void>} [options.dropSession] - as for governSignIn: a dead `auth` keeps the new one out
  * @param {() => void} [options.onUnauthorized] - a client's request came back "Missing Credentials"; the Hub
@@ -668,6 +782,7 @@ export function clientRequestOptions(method, args) {
 export function createClientSessionPolicy({
     lock,
     hubSignedIn,
+    gate = null,
     log,
     dropSession = async () => {},
     onUnauthorized = () => {},
@@ -676,7 +791,7 @@ export function createClientSessionPolicy({
     /** @param {any} result */
     const watch = (result) => {
         if (result?.status === 401 && String(result?.message ?? '').includes('Missing Credentials')) {
-            onUnauthorized();
+            sessionCaller.exit(onUnauthorized);
         }
         return result;
     };
@@ -696,7 +811,7 @@ export function createClientSessionPolicy({
                 if (args?.[0]?.userInitiated === true) {
                     log(`${who} signed the Hub out of VRChat`);
                     if (signOut) {
-                        await signOut();
+                        await sessionCaller.exit(signOut);
                         return undefined;
                     }
                     return lock.run(() => next([]));
@@ -715,13 +830,25 @@ export function createClientSessionPolicy({
                     // Not ours to judge; pass it on.
                 }
                 if (authorization && path.endsWith('/auth/user')) {
-                    if (hubSignedIn()) {
-                        log(`${who} asked to sign in; the Hub is signed in already, answering with its session`);
+                    const withSession = () => {
                         const { [authorization]: _dropped, ...rest } = headers;
                         const stripped = { ...request, headers: rest };
                         return next([method === 'ExecuteJson' ? JSON.stringify(stripped) : stripped]);
+                    };
+                    if (hubSignedIn()) {
+                        log(`${who} asked to sign in; the Hub is signed in already, answering with its session`);
+                        return withSession();
                     }
+                    const signInsBefore = gate?.signInCount();
                     return lock.run(async () => {
+                        // The Hub's own sign-in may have held the lock. It is
+                        // through by now, but `isLoggedIn` lags behind it.
+                        if (hubSignedIn() || (gate && gate.signInCount() !== signInsBefore)) {
+                            log(
+                                `${who} asked to sign in; the Hub signed in while it waited, answering with its session`
+                            );
+                            return withSession();
+                        }
                         await dropSession();
                         return next(args);
                     });

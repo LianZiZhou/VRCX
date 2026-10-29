@@ -3,6 +3,9 @@
  * pushes only while a window is open, and opens with history.
  */
 
+import v8 from 'node:v8';
+import vm from 'node:vm';
+
 import {
     INSPECTOR_BUFFER,
     INSPECTOR_MAX_RAW,
@@ -83,6 +86,23 @@ describe('socket inspector', () => {
         expect(entry.truncated).toBe(true);
         expect(entry.size).toBe(big.length);
         expect(entry.raw).toHaveLength(INSPECTOR_MAX_RAW);
+    });
+
+    it('does not keep the whole of a frame it cut', () => {
+        v8.setFlagsFromString('--expose-gc');
+        const gc = vm.runInNewContext('gc');
+        gc();
+        const before = v8.getHeapStatistics().used_heap_size;
+        for (let i = 0; i < 20; i++) {
+            const rows = Array.from({ length: 40000 }, (_, j) => ({ id: j, i, name: `user_${j}_${i}` }));
+            recordLinkFrame('in', { t: 'result', i, p: rows }, 0);
+        }
+        gc();
+        const retained = v8.getHeapStatistics().used_heap_size - before;
+        expect(linkFrameSnapshot().at(-1).truncated).toBe(true);
+        // About 3 MB for twenty cut frames; about 35 MB when each one kept its
+        // serialized whole alive.
+        expect(retained).toBeLessThan(10 * 1024 * 1024);
     });
 
     it('is fed by the pipeline relay on both the socket and the mirror path', () => {

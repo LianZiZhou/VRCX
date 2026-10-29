@@ -17,7 +17,10 @@
  * module scope, so this module never imports it back.
  */
 
+import * as workerTimers from 'worker-timers';
+
 import { recordSocketMessage, SocketChannel } from '../client/socketInspector.js';
+import { watchState } from '../../services/watchState.js';
 
 /** @type {((raw: string) => void) | null} */
 let observer = null;
@@ -131,4 +134,55 @@ export function retryPipelineInit(init, stillWanted) {
         }
     }, delay);
     initRetryTimer.unref?.();
+}
+
+/** A socket that lasted this long was not flapping, so the next reconnect is quick again. */
+const RECONNECT_STABLE_MS = 2 * 60 * 1000;
+
+let reconnectTimer = null;
+let reconnectDelay = INIT_RETRY_MIN_MS;
+let lastReconnectAt = -Infinity;
+
+/**
+ * `services/websocket.js` calls this when the pipeline socket closed. Upstream
+ * reconnected after a fixed five seconds, so a pipeline host that refused
+ * every socket, or accepted each one and dropped it, was retried 720 times an
+ * hour, and every reopen after an abnormal close refreshed every friend. One
+ * reconnect at a time now (a Chromium socket error closes twice), doubling
+ * while sockets keep closing soon after the last reconnect.
+ *
+ * Worker timers, like the fixed retry it replaces: a hidden desktop window
+ * throttles plain timers to once a minute.
+ *
+ * @param {() => void} init - `initWebsocket`
+ * @param {() => boolean} noSocket - whether nothing has opened another socket meanwhile
+ */
+export function retryPipelineReconnect(init, noSocket) {
+    // Not a truthiness test: a worker timer's id can be 0.
+    if (reconnectTimer !== null) {
+        return;
+    }
+    if (Date.now() - lastReconnectAt > RECONNECT_STABLE_MS) {
+        reconnectDelay = INIT_RETRY_MIN_MS;
+    }
+    const delay = reconnectDelay;
+    reconnectDelay = Math.min(reconnectDelay * 2, INIT_RETRY_MAX_MS);
+    reconnectTimer = workerTimers.setTimeout(() => {
+        reconnectTimer = null;
+        if (watchState.isLoggedIn && watchState.isFriendsLoaded && noSocket()) {
+            lastReconnectAt = Date.now();
+            init();
+        }
+    }, delay);
+}
+
+/**
+ * Whether a reconnect after a close is waiting out its back-off. The Hub's
+ * watchdog stands down meanwhile: its own reconnect would skip the back-off,
+ * and every reopen after an abnormal close refreshes every friend.
+ *
+ * @returns {boolean}
+ */
+export function pipelineReconnectPending() {
+    return reconnectTimer !== null;
 }

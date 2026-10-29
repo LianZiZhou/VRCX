@@ -11,8 +11,9 @@
  *
  * The originating client sends these up and does **not** process them locally
  * (game state excepted: the machine still needs to know its own game is up).
- * The Hub processes them once, writes the rows, and broadcasts the result back
- * to every client including the sender. One code path, one writer, and no
+ * The Hub processes them once, writes the rows, and broadcasts the result to
+ * every other client; the sender handles its own copy when the Hub
+ * acknowledges it (`client/connection.js`). One code path, one writer, and no
  * double-processing on the machine that happened to produce the data.
  *
  * Where the guard lives matters. Game log lines and game state reach the app
@@ -31,9 +32,10 @@
  * dedupe latched on a frame that never went out, so the Hub never learned the
  * game was running.
  *
- * The Hub's echo comes back through the very same entry points. It is
- * delivered inside `replayFromHub()`, which makes every `uplink*` call answer
- * "not taken" so the line is processed rather than sent up again.
+ * The Hub's echo, and the sender's own copy, come back through the very same
+ * entry points. They are delivered inside `replayFromHub()`, which makes
+ * every `uplink*` call answer "not taken" so the line is processed rather
+ * than sent up again.
  *
  * Dependency-light so `stores/updateLoop.js` and `stores/vrcx.js` can import it
  * without dragging the transport into the standalone bundle's hot path.
@@ -61,7 +63,7 @@ export const uplinkStats = {
     lastGameStateSent: null
 };
 
-/** @type {((kind: string, data: any) => boolean) | null} */
+/** @type {((kind: string, data: any, opts?: { once?: boolean }) => boolean) | null} */
 let sender = null;
 /** Depth of `replayFromHub` calls in progress. */
 let replaying = 0;
@@ -75,7 +77,8 @@ let lastKnownGameState = null;
 let lastSentGameState = null;
 
 /**
- * @param {((kind: string, data: any) => boolean) | null} fn - returns whether the frame was sent
+ * @param {((kind: string, data: any, opts?: { once?: boolean }) => boolean) | null} fn - returns whether
+ *   the frame was sent; `once` is `client/connection.js#uplink`'s
  */
 export function setUplinkSender(fn) {
     sender = fn;
@@ -135,14 +138,15 @@ export function replayFromHub(fn) {
 /**
  * @param {string} kind
  * @param {any} data
+ * @param {{ once?: boolean }} [opts]
  * @returns {boolean} whether the frame went out
  */
-function send(kind, data) {
+function send(kind, data, opts) {
     if (!sender) {
         return false;
     }
     try {
-        return sender(kind, data) === true;
+        return sender(kind, data, opts) === true;
     } catch (err) {
         console.error('[hub] Failed to uplink', kind, err);
         return false;
@@ -344,12 +348,19 @@ function gameStateFromStore() {
 /**
  * The link is (back) up. Re-announce the game state -- the Hub may be a fresh
  * process that knows nothing -- then flush what waited, oldest first:
- * backlog, then live lines, then Photon. Game state goes first so the Hub
- * has `isGameRunning` set before it processes any of the rest.
+ * backlog, then live lines, then Photon.
  *
+ * A running game is announced first, so the Hub has `isGameRunning` set
+ * before it processes any of the rest; a stopped one last, so the lines
+ * from before it stopped are not handled as a stopped game's. On a link
+ * that may still owe frames (`resendUnacked`), the running state goes once
+ * ahead of those too, and again after them in case they carried an older
+ * one: a fresh Hub otherwise handled the re-sent lines as a stopped game's.
+ *
+ * @param {{ resendUnacked?: () => void }} [link] - `client/connection.js#resendUnacked`
  * @returns {{ gameState: boolean, backlog: number, lines: number, ipc: number }} what went out
  */
-export function notifyUplinkReady() {
+export function notifyUplinkReady({ resendUnacked } = {}) {
     const result = { gameState: false, backlog: 0, lines: 0, ipc: 0 };
     if (!sender) {
         return result;
@@ -359,6 +370,14 @@ export function notifyUplinkReady() {
     const state = lastKnownGameState ?? gameStateFromStore();
     if (state) {
         lastKnownGameState = state;
+    }
+    if (resendUnacked) {
+        if (state?.isGameRunning) {
+            send(UplinkKind.GAME_STATE, state, { once: true });
+        }
+        resendUnacked();
+    }
+    if (state?.isGameRunning) {
         result.gameState = sendGameState(state);
         if (!result.gameState) {
             return result;
@@ -394,6 +413,10 @@ export function notifyUplinkReady() {
         queue.ipc.shift();
         result.ipc++;
         uplinkStats.sent.ipc++;
+    }
+
+    if (state && !state.isGameRunning) {
+        result.gameState = sendGameState(state);
     }
     return result;
 }

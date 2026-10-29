@@ -3,7 +3,7 @@
  * finished before the next.
  */
 
-import { createOrderedQueue, replayGameLogBacklog } from '../shared/gameLogReplay.js';
+import { createOrderedQueue, replayGameLogBacklog, replayGameLogLines } from '../shared/gameLogReplay.js';
 import { summarizeDatabase } from '../migrate/snapshot.js';
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -36,6 +36,46 @@ describe('backlog replay', () => {
     });
 });
 
+describe('raw line replay', () => {
+    /**
+     * Like addGameLogEvent: a `location-destination` and a `location` each
+     * close the current instance (its players leave) before a new list is
+     * set up, and a join goes into whatever list is current when it starts.
+     */
+    function createCoordinator() {
+        const model = { location: 'wrld_a', players: new Map([['p1', 'wrld_a']]), leaves: [], joins: [] };
+        model.addEvent = async (line) => {
+            if (line === 'destination' || line === 'location') {
+                model.leaves.push(...model.players.keys());
+                await tick();
+                model.location = line === 'location' ? 'wrld_b' : 'traveling';
+                model.players = new Map();
+                return;
+            }
+            const location = model.location;
+            model.players.set(line, location);
+            model.joins.push([line, location]);
+        };
+        return model;
+    }
+
+    it('finishes each line before the next, so the joins land in the new instance', async () => {
+        const model = createCoordinator();
+        await replayGameLogLines(['destination', 'location', 'x'], model.addEvent);
+        expect(model.leaves).toEqual(['p1']);
+        expect(model.joins).toEqual([['x', 'wrld_b']]);
+        expect([...model.players.keys()]).toEqual(['x']);
+    });
+
+    it('is what starting them all at once got wrong', async () => {
+        const model = createCoordinator();
+        await Promise.all(['destination', 'location', 'x'].map((line) => model.addEvent(line)));
+        expect(model.leaves).toEqual(['p1', 'p1']);
+        expect(model.joins).toEqual([['x', 'wrld_a']]);
+        expect(model.players.has('x')).toBe(false);
+    });
+});
+
 describe('ordered queue', () => {
     it('runs work one piece after another, and carries on past a failure', async () => {
         const errors = [];
@@ -52,6 +92,18 @@ describe('ordered queue', () => {
         await inOrder('live', () => done.push('live'));
         expect(done).toEqual(['backlog', 'live']);
         expect(errors).toEqual([['broken', 'bad line']]);
+    });
+
+    it('drains: settles once everything queued so far has', async () => {
+        const done = [];
+        const inOrder = createOrderedQueue(() => {});
+        inOrder('backlog', async () => {
+            await tick();
+            done.push('backlog');
+        });
+        inOrder('live', () => done.push('live'));
+        await inOrder.drain();
+        expect(done).toEqual(['backlog', 'live']);
     });
 });
 

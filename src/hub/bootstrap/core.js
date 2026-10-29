@@ -35,6 +35,7 @@ import { router } from '../shims/router.js';
 import configRepository from '../../services/config';
 import { watchState } from '../../services/watchState';
 import { reconnectWebSocket, wsState } from '../../services/websocket.js';
+import { pipelineReconnectPending } from '../shared/pipelineRelay.js';
 import vrcxJsonStorage from '../../services/jsonStorage';
 
 /**
@@ -117,12 +118,22 @@ const SIGN_IN_RETRY_MAX_MS = 5 * 60 * 1000;
 const SIGN_IN_SETTLE_MS = 3000;
 
 /**
- * Written when the Hub signs itself out, cleared when it is back in. A Hub
- * restarted in between finds `lastUserLoggedIn` gone (upstream's logout flow
- * removes it) and would otherwise wait for a client; this says whom to resume.
- * A person signing out from a client never sets it, so that stays a sign-out.
+ * Written when the Hub signs itself out, and at start-up before the stored
+ * session is tried; cleared when it is back in. A Hub restarted in between
+ * finds `lastUserLoggedIn` gone (upstream's logout flow removes it, and so
+ * does a re-login that fails for any reason, a network blip included) and
+ * would otherwise wait for a client; this says whom to resume. A person
+ * signing out from a client never sets it, so that stays a sign-out.
  */
 const RESUME_USER_KEY = 'VRCX_hubResumeUser';
+
+/**
+ * Set while a person's sign-out from a client stands, so it survives a
+ * restart. `lastUserLoggedIn` cannot say it: a mirror that stays signed in
+ * writes it again from its update loop, and a restarted Hub then signed
+ * straight back in with the saved password.
+ */
+const SIGNED_OUT_BY_PERSON_KEY = 'VRCX_hubSignedOutByPerson';
 
 /** How often the pipeline watchdog looks, and how long a gap it lets pass. */
 const PIPELINE_WATCHDOG_MS = 30000;
@@ -156,7 +167,9 @@ function sleep(ms, signal) {
  *   that cuts the current back-off short, for when a client has just signed in
  * @property {{ intervalMs?: number, graceMs?: number, reconnect?: () => void }} [watchdog]
  * @property {{ secondFactorPending: () => boolean, secondFactorAnswered: () => boolean, settled: () => void,
- *              signedOutByPerson?: () => boolean }} [signInGate]
+ *              signedOutByPerson?: () => boolean, noteSignOutByPerson?: () => void,
+ *              onSignedOutByPerson?: (listener: (signedOut: boolean) => void) => () => void,
+ *              signInCount?: () => number }} [signInGate]
  *   - where the sign-in stands (`server/signInAuthority.js`); without it every retry may use the password
  * @property {() => Promise<unknown>} [fetchCurrentUser] - `auth/user` with the current jar (a test seam)
  */
@@ -276,6 +289,10 @@ function createSessionKeeper(stores, options) {
     let running = false;
     /** The user the Hub was last signed in as; who to sign back in as. */
     let lastUserId = null;
+    /** `signInGate.signInCount()` when this process was last signed out; null before that. */
+    let signInsAtSignOut = null;
+    /** `signInGate.signInCount()` when `signIn()` began. */
+    let signInsAtStart = null;
 
     // A client signing in writes `lastUserLoggedIn`; the Hub is told and
     // stops waiting out its back-off.
@@ -369,14 +386,30 @@ function createSessionKeeper(stores, options) {
      * session is a plain `auth/user`; a password sign-in on top of it would be
      * one more chance for VRChat to want a second factor.
      *
+     * Once this process has been signed out, the gate's count of sign-ins
+     * says it, not `lastUserLoggedIn`: a mirror that stays signed in writes
+     * that again from its update loop, with no sign-in behind it, and every
+     * retry then resumed a session that was not there instead of using the
+     * saved login. A start-up re-login that failed signs out without
+     * `isLoggedIn` ever having been true; upstream's logout flow empties
+     * `loginForm.lastUserLoggedIn` then, and a mirror's write does not fill
+     * it again.
+     *
      * @returns {Promise<boolean>}
      */
     async function clientHasSignedIn() {
         try {
-            return (await configRepository.getString('lastUserLoggedIn')) !== null;
+            if ((await configRepository.getString('lastUserLoggedIn')) === null) {
+                return false;
+            }
         } catch {
             return false;
         }
+        const since = signInsAtSignOut ?? (stores.auth.loginForm?.lastUserLoggedIn === '' ? signInsAtStart : null);
+        if (since === null || typeof signInGate?.signInCount !== 'function') {
+            return true;
+        }
+        return signInGate.signInCount() !== since;
     }
 
     /** @returns {Promise<boolean>} */
@@ -395,6 +428,10 @@ function createSessionKeeper(stores, options) {
 
     /** A previous Hub process signed itself out and was restarted before it got back in. */
     async function adoptResumeMarker() {
+        if (signInGate?.signedOutByPerson?.()) {
+            // A person's sign-out since outranks it.
+            return;
+        }
         try {
             const marker = await configRepository.getString(RESUME_USER_KEY);
             if (!marker) {
@@ -410,6 +447,47 @@ function createSessionKeeper(stores, options) {
             // Not readable yet; the usual path applies.
         }
     }
+
+    /** A person signed the previous Hub process out, and nobody has signed in since. */
+    async function adoptSignOutByPerson() {
+        try {
+            if ((await configRepository.getString(SIGNED_OUT_BY_PERSON_KEY)) !== null) {
+                signInGate?.noteSignOutByPerson?.();
+            }
+        } catch {
+            // Not readable yet; the usual path applies.
+        }
+    }
+
+    /**
+     * Start-up with a stored session: remember whom it belongs to. Upstream's
+     * re-login after a 401 signs out when it fails -- on a 429 or a network
+     * blip as much as on a wrong password -- and that removes
+     * `lastUserLoggedIn`, which left the Hub with nobody to resume and waiting
+     * for a client, restarts included, though the saved login was still good.
+     */
+    async function rememberStoredUser() {
+        if (lastUserId || signInGate?.signedOutByPerson?.()) {
+            return;
+        }
+        try {
+            const stored = await configRepository.getString('lastUserLoggedIn');
+            if (stored) {
+                lastUserId = stored;
+                await configRepository.setString(RESUME_USER_KEY, stored);
+            }
+        } catch {
+            // Not readable yet; the usual path applies.
+        }
+    }
+
+    // Kept in the shared `configs` table, so a restart still knows.
+    const stopRemembering = signInGate?.onSignedOutByPerson?.((signedOut) => {
+        const write = signedOut
+            ? configRepository.setString(SIGNED_OUT_BY_PERSON_KEY, 'true')
+            : configRepository.remove(SIGNED_OUT_BY_PERSON_KEY);
+        Promise.resolve(write).catch(() => {});
+    });
 
     /**
      * The back-off loop. Only one runs at a time; it ends when the Hub is
@@ -462,6 +540,7 @@ function createSessionKeeper(stores, options) {
                 configRepository.remove(RESUME_USER_KEY).catch(() => {});
                 return;
             }
+            signInsAtSignOut = signInGate?.signInCount?.() ?? null;
             if (signal?.aborted || running) {
                 return;
             }
@@ -482,10 +561,16 @@ function createSessionKeeper(stores, options) {
         { flush: 'sync' }
     );
     signal?.addEventListener('abort', stopWatching, { once: true });
+    if (stopRemembering) {
+        signal?.addEventListener('abort', stopRemembering, { once: true });
+    }
 
     return {
         async signIn() {
+            signInsAtStart = signInGate?.signInCount?.() ?? null;
+            await adoptSignOutByPerson();
             await adoptResumeMarker();
+            await rememberStoredUser();
             if (await attemptSignIn()) {
                 return;
             }
@@ -502,6 +587,8 @@ function createSessionKeeper(stores, options) {
  * `services/websocket.js` retries on its own after a close and after a
  * failed token fetch. This covers what that cannot see: a socket that never
  * opens, or a token response that was not an error but not `ok` either.
+ * It stands down while that close-retry is waiting out its back-off, so a
+ * socket VRChat keeps dropping is not also reopened every grace period.
  * `reconnectWebSocket()` tears down whatever is there and starts over, and
  * declines on its own when the Hub is not signed in.
  *
@@ -516,7 +603,7 @@ function startPipelineWatchdog(options) {
 
     let downSince = null;
     const timer = setInterval(() => {
-        if (!watchState.isLoggedIn || !watchState.isFriendsLoaded || wsState.connected) {
+        if (!watchState.isLoggedIn || !watchState.isFriendsLoaded || wsState.connected || pipelineReconnectPending()) {
             downSince = null;
             return;
         }

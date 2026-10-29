@@ -66,7 +66,14 @@ export const WATCHED_CONFIG_KEYS = [
     // settings/general.js
     watched('VRCX_udonExceptionLogging', 'generalSettings', 'udonExceptionLogging', 'bool', false),
     watched('VRCX_logResourceLoad', 'generalSettings', 'logResourceLoad', 'bool', false),
-    watched('VRCX_localFavoriteFriendsGroups', 'generalSettings', 'localFavoriteFriendsGroups', 'json', '[]'),
+    watched(
+        'VRCX_localFavoriteFriendsGroups',
+        'generalSettings',
+        'localFavoriteFriendsGroups',
+        'json',
+        '[]',
+        (stores) => stores.friend?.updateLocalFavoriteFriends?.()
+    ),
     watched('VRCX_autoStateChangeEnabled', 'generalSettings', 'autoStateChangeEnabled', 'bool', false),
     watched('VRCX_autoStateChangeAloneStatus', 'generalSettings', 'autoStateChangeAloneStatus', 'string', 'join me'),
     watched('VRCX_autoStateChangeCompanyStatus', 'generalSettings', 'autoStateChangeCompanyStatus', 'string', 'busy'),
@@ -108,10 +115,39 @@ const SIGN_IN_HINT_KEYS = new Set(['lastUserLoggedIn'].map(transformKey));
 const CONFIGS_TABLE = /\bconfigs\b/i;
 
 /**
+ * A watched key's value, parsed the way its store's init parses it.
+ *
+ * @param {object} configRepository
+ * @param {WatchedKey} entry
+ * @returns {Promise<any>}
+ */
+export async function readWatchedValue(configRepository, entry) {
+    switch (entry.type) {
+        case 'bool':
+            return configRepository.getBool(entry.key, entry.defaultValue);
+        case 'int':
+            return configRepository.getInt(entry.key, entry.defaultValue);
+        case 'json': {
+            const raw = await configRepository.getString(entry.key, entry.defaultValue);
+            try {
+                return JSON.parse(raw);
+            } catch {
+                return JSON.parse(entry.defaultValue);
+            }
+        }
+        default:
+            return configRepository.getString(entry.key, entry.defaultValue);
+    }
+}
+
+/**
  * @param {{ stores: object, configRepository: object,
  *           log?: (message: string, detail?: any) => void, verbose?: boolean,
  *           onSignInHint?: () => void, debounceMs?: number,
- *           setTimer?: typeof setTimeout }} options
+ *           setTimer?: typeof setTimeout,
+ *           onClientWrite?: (key: string, writer: object | null) => void }} options
+ *   `onClientWrite` hears of each watched key a client wrote, braked like the
+ *   re-read; `writer` is null when more than one client wrote it meanwhile
  */
 export function createConfigSync(options) {
     const {
@@ -121,37 +157,17 @@ export function createConfigSync(options) {
         verbose = false,
         onSignInHint = () => {},
         debounceMs = 50,
-        setTimer = setTimeout
+        setTimer = setTimeout,
+        onClientWrite = () => {}
     } = options;
 
     /** @type {Map<string, WatchedKey>} transformed key -> entry */
     const byKey = new Map(WATCHED_CONFIG_KEYS.map((entry) => [transformKey(entry.key), entry]));
     /** @type {Map<string, any>} transformed key -> pending timer */
     const pending = new Map();
+    /** @type {Map<string, object | null>} transformed key -> who wrote it while pending */
+    const writers = new Map();
     const stats = { observed: 0, applied: 0, ignored: 0 };
-
-    /**
-     * @param {WatchedKey} entry
-     * @returns {Promise<any>}
-     */
-    async function readValue(entry) {
-        switch (entry.type) {
-            case 'bool':
-                return configRepository.getBool(entry.key, entry.defaultValue);
-            case 'int':
-                return configRepository.getInt(entry.key, entry.defaultValue);
-            case 'json': {
-                const raw = await configRepository.getString(entry.key, entry.defaultValue);
-                try {
-                    return JSON.parse(raw);
-                } catch {
-                    return JSON.parse(entry.defaultValue);
-                }
-            }
-            default:
-                return configRepository.getString(entry.key, entry.defaultValue);
-        }
-    }
 
     /**
      * @param {WatchedKey} entry
@@ -162,7 +178,7 @@ export function createConfigSync(options) {
             return;
         }
         try {
-            const value = await readValue(entry);
+            const value = await readWatchedValue(configRepository, entry);
             store[entry.prop] = value;
             entry.after?.(stores, value);
             stats.applied++;
@@ -178,8 +194,9 @@ export function createConfigSync(options) {
          *
          * @param {string} sql
          * @param {Map<string, any> | Record<string, any> | null} args
+         * @param {object | null} [client] - who issued it
          */
-        observe(sql, args) {
+        observe(sql, args, client = null) {
             if (typeof sql !== 'string' || !CONFIGS_TABLE.test(sql)) {
                 return;
             }
@@ -201,11 +218,18 @@ export function createConfigSync(options) {
                 return;
             }
             if (pending.has(key)) {
+                if (writers.get(key) !== client) {
+                    writers.set(key, null);
+                }
                 return;
             }
+            writers.set(key, client);
             const timer = setTimer(() => {
                 pending.delete(key);
+                const writer = writers.get(key) ?? null;
+                writers.delete(key);
                 apply(entry).catch(() => {});
+                onClientWrite(key, writer);
             }, debounceMs);
             timer?.unref?.();
             pending.set(key, timer);
