@@ -50,7 +50,9 @@ const ALLOWANCE = {
     // sign-in (Authorization header) must not be merged with a plain GET of
     // the same URL: it got the plain request's 401 and signed the Hub out.
     'src/services/request.js': 20,
-    'src/services/websocket.js': 25,
+    // The fixed five-second reconnect after a close became one backing-off
+    // retry, which also drops the worker-timers import it was the only use of.
+    'src/services/websocket.js': 28,
     'src/stores/updateLoop.js': 60,
     'src/stores/vrcx.js': 44,
     // Upstream's auto-update installs plain VRCX over the fork, which dropped

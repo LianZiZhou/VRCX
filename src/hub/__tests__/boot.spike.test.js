@@ -89,4 +89,10 @@ describe('headless Hub boot', () => {
         timers.clearInterval(handle);
         expect(typeof timers.setTimeout).toBe('function');
     });
+
+    it('refuses activity worker tasks rather than reaching for a Worker', async () => {
+        // The specifier `stores/activity.js` uses, give or take the depth.
+        const { runActivityWorkerTask } = await import('../../workers/activityWorkerRunner.js');
+        await expect(runActivityWorkerTask('computeSessionsSnapshot', {})).rejects.toThrow(/headless Hub/);
+    });
 });

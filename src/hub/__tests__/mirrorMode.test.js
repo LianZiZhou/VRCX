@@ -26,7 +26,13 @@ import { emitPipelineMessage, setPipelineInjector } from '../shared/pipelineRela
 import { EXPECTED_DATABASE_VERSION } from '../shared/schema.js';
 import { guardDatabase } from '../client/databaseGuard.js';
 import { runHub } from '../server/runHub.js';
-import { lastReportedGameState, uplinkQueueDepth, uplinkStats } from '../client/uplink.js';
+import {
+    isReplayingUplink,
+    lastReportedGameState,
+    uplinkGameLogLines,
+    uplinkQueueDepth,
+    uplinkStats
+} from '../client/uplink.js';
 
 /**
  * The Hub's own data core runs in this process too and watches the real
@@ -179,6 +185,8 @@ describe('mirror mode', () => {
                 [HubSettingKey.TOKEN]: token
             });
 
+            // Left over from an earlier attach; the Hub here is not signed in.
+            hubClientState.hubSignedIn = true;
             const result = await initMirrorMode({
                 storage,
                 localWebApi,
@@ -188,6 +196,7 @@ describe('mirror mode', () => {
             expect(result).not.toBeNull();
             expect(getHubMode()).toBe(HubMode.MIRROR);
             expect(hubClientState.active).toBe(true);
+            expect(hubClientState.hubSignedIn).toBe(false);
             expect(globalThis.SQLite).not.toBe(localSQLite);
 
             // A query now travels to the Hub and back.
@@ -307,6 +316,9 @@ describe('mirror mode', () => {
             try {
                 const connection = getHubConnection();
                 const reconnectsBefore = hubClientState.reconnects;
+                // A `session` broadcast this mirror missed: the welcome on the
+                // new link says how the Hub stands.
+                hubClientState.hubSignedIn = true;
                 // Drop the socket from the Hub's side; the client reconnects on its own.
                 for (const socket of hub.server.clientList) {
                     socket.terminate();
@@ -315,6 +327,7 @@ describe('mirror mode', () => {
                     timeout: 10000
                 });
                 expect(connection.state).toBe('ready');
+                expect(hubClientState.hubSignedIn).toBe(false);
                 await vi.waitFor(() =>
                     expect(reported.at(-1)).toEqual({ isGameRunning: true, isSteamVRRunning: false })
                 );
@@ -324,6 +337,74 @@ describe('mirror mode', () => {
                 expect(uplinkStats.flushes).toBeGreaterThanOrEqual(2);
             } finally {
                 hub.registry.report = original;
+            }
+        }, 15000);
+
+        it('replays the lines of one echo one after another, each as an echo', async () => {
+            const calls = [];
+            globalThis.$pinia = {
+                gameLog: {
+                    // Like addGameLogEvent: what runs after the first await
+                    // is outside replayFromHub(), and a line that started
+                    // there would be sent up to the Hub again.
+                    addGameLogEvent: async (line) => {
+                        calls.push(`${line} start, echo ${isReplayingUplink()}`);
+                        await new Promise((resolve) => setTimeout(resolve, 5));
+                        calls.push(`${line} done`);
+                    }
+                },
+                vrcx: { ipcEvent() {} },
+                game: { isGameRunning: false, isSteamVRRunning: false },
+                feed: { addFeedEntry: () => {} },
+                notification: { queueFeedNoty: () => {} }
+            };
+            await vi.waitFor(() => expect(hubClientState.hub).not.toBeNull());
+            await hub.server.broadcast('gamelog', ['location', 'joined']);
+            await vi.waitFor(() => expect(calls).toHaveLength(4));
+            expect(calls).toEqual([
+                'location start, echo true',
+                'location done',
+                'joined start, echo true',
+                'joined done'
+            ]);
+        });
+
+        it("handles this machine's own lines even when its link dropped before the Hub's echo", async () => {
+            const lines = [];
+            globalThis.$pinia = {
+                gameLog: { addGameLogEvent: (line) => lines.push(line) },
+                vrcx: { ipcEvent() {} },
+                game: { isGameRunning: true, isSteamVRRunning: false },
+                feed: { addFeedEntry: () => {} },
+                notification: { queueFeedNoty: () => {} }
+            };
+            let release;
+            const held = new Promise((resolve) => {
+                release = resolve;
+            });
+            const atHub = [];
+            const addGameLogEvent = vi.spyOn(hub.stores.gameLog, 'addGameLogEvent').mockImplementation(async (line) => {
+                atHub.push(line);
+                await held;
+            });
+            try {
+                const reconnectsBefore = hubClientState.reconnects;
+                expect(uplinkGameLogLines(['["location wrld_b"]'])).toBe(true);
+                await vi.waitFor(() => expect(atHub).toEqual(['["location wrld_b"]']));
+                // The link goes while the Hub is at it, and the Hub is done
+                // (and has echoed) before this machine is back.
+                for (const socket of hub.server.clientList) {
+                    socket.terminate();
+                }
+                await vi.waitFor(() => expect(hub.server.clientCount).toBe(0));
+                release();
+                await vi.waitFor(() => expect(hubClientState.reconnects).toBe(reconnectsBefore + 1), {
+                    timeout: 10000
+                });
+                await vi.waitFor(() => expect(lines).toEqual(['["location wrld_b"]']));
+                expect(atHub).toHaveLength(1);
+            } finally {
+                addGameLogEvent.mockRestore();
             }
         }, 15000);
 

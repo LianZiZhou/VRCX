@@ -26,6 +26,7 @@ import { watchState } from './watchState';
 // mirror clients; see src/hub/shared/pipelineRelay.js.
 import { isMirrorMode } from '../hub/shared/mode.js';
 import { emitPipelineMessage, retryPipelineInit, setPipelineInjector } from '../hub/shared/pipelineRelay.js';
+import { retryPipelineReconnect } from '../hub/shared/pipelineRelay.js';
 
 let webSocket = null;
 let lastWebSocketMessage = '';
@@ -110,11 +111,8 @@ function connectWebSocket(token) {
         if (!webSocketClosedGracefully || AppDebug.debugWebSocket) {
             console.log('WebSocket closed', { code, reason });
         }
-        setTimeout(() => {
-            if (watchState.isLoggedIn && watchState.isFriendsLoaded && webSocket === null) {
-                initWebsocket();
-            }
-        }, 5000);
+        // [hub] One reconnect at a time, backing off while sockets keep dropping.
+        retryPipelineReconnect(initWebsocket, () => webSocket === null);
     };
     socket.onerror = () => {
         if (AppDebug.errorNoty) {

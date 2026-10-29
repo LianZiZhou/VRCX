@@ -53,7 +53,10 @@ export default defineConfig(({ mode }) => {
                     // beside it. The tool shares the protocol and channel code
                     // with the Hub, which Rollup puts in a common chunk.
                     main: resolve(here, 'hub/main.js'),
-                    migrate: resolve(here, 'hub/migrate/cli.js')
+                    migrate: resolve(here, 'hub/migrate/cli.js'),
+                    // The Hub copies its own database in a child process
+                    // running this; see hub/server/databaseCopy.js.
+                    'snapshot-child': resolve(here, 'hub/migrate/snapshotChild.js')
                 },
                 output: { entryFileNames: '[name].js' }
             }
@@ -82,6 +85,11 @@ export default defineConfig(({ mode }) => {
                 { find: /^(?:\.\.\/)+localization$/, replacement: resolve(shims, 'localization.js') },
                 // Builds its timer worker with new Worker(URL.createObjectURL(...)).
                 { find: 'worker-timers', replacement: resolve(shims, 'worker-timers.js') },
+                // Builds the activity worker with new Worker(...), which Node lacks.
+                {
+                    find: /^(?:\.\.\/)+workers\/activityWorkerRunner(?:\.js)?$/,
+                    replacement: resolve(shims, 'activityWorkerRunner.js')
+                },
                 // Retains toasts forever without a mounted <Toaster>.
                 { find: 'vue-sonner', replacement: resolve(shims, 'vue-sonner.js') },
                 { find: 'noty', replacement: resolve(shims, 'noty.js') },

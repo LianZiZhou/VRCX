@@ -5,6 +5,7 @@
 
 import { transformKey } from '../../services/config.js';
 import { createConfigSync, WATCHED_CONFIG_KEYS } from '../server/configSync.js';
+import { followConfigWrite } from '../client/configFollow.js';
 import { mountHubCore } from '../bootstrap/core.js';
 
 /**
@@ -140,5 +141,92 @@ describe('config sync', () => {
         const stores = { advancedSettings: { gameLogDisabled: true }, generalSettings: {}, vrcx: {} };
         const sync = createConfigSync({ stores, configRepository: fakeConfigRepository() });
         expect(sync.effective().VRCX_gameLogDisabled).toBe(true);
+    });
+
+    it('says which watched key a client wrote, and who, once per burst', async () => {
+        const notified = [];
+        const timers = [];
+        const sync = createConfigSync({
+            stores: { advancedSettings: {}, generalSettings: {}, vrcx: {} },
+            configRepository: fakeConfigRepository(),
+            setTimer: (fn) => timers.push(fn),
+            onClientWrite: (key, writer) => notified.push([key, writer])
+        });
+        const clientA = { clientName: 'A' };
+        const clientB = { clientName: 'B' };
+
+        sync.observe(...write('VRCX_localFavoriteFriendsGroups', '["local:X","local:G"]'), clientA);
+        sync.observe(...write('VRCX_localFavoriteFriendsGroups', '["local:X","local:G","local:H"]'), clientA);
+        sync.observe(...write('VRCX_autoAcceptInviteGroups', '[]'), clientA);
+        sync.observe(...write('VRCX_autoAcceptInviteGroups', '["g"]'), clientB);
+        sync.observe(...write('VRCX_LocationX', '10'), clientA);
+        for (const fire of timers) {
+            fire();
+        }
+
+        expect(notified).toEqual([
+            [transformKey('VRCX_localFavoriteFriendsGroups'), clientA],
+            // Two writers meanwhile: everyone re-reads, the writers included.
+            [transformKey('VRCX_autoAcceptInviteGroups'), null]
+        ]);
+    });
+});
+
+describe('a mirror following another client', () => {
+    const key = transformKey('VRCX_localFavoriteFriendsGroups');
+
+    it('re-reads the key another client wrote, with the side effect its setter has', async () => {
+        let favouritesRebuilt = 0;
+        const stores = {
+            generalSettings: { localFavoriteFriendsGroups: ['local:X'] },
+            friend: { updateLocalFavoriteFriends: () => favouritesRebuilt++ }
+        };
+        const repository = fakeConfigRepository({ VRCX_localFavoriteFriendsGroups: '["local:X","local:G"]' });
+
+        await followConfigWrite(key, { stores, repository });
+        expect(stores.generalSettings.localFavoriteFriendsGroups).toEqual(['local:X', 'local:G']);
+        expect(favouritesRebuilt).toBe(1);
+    });
+
+    it('reads once at a time, and once more for a write that arrived meanwhile', async () => {
+        let reads = 0;
+        let release;
+        const repository = {
+            async getString() {
+                reads++;
+                if (reads === 1) {
+                    await new Promise((resolve) => {
+                        release = resolve;
+                    });
+                }
+                return '["local:G"]';
+            }
+        };
+        const stores = { generalSettings: { localFavoriteFriendsGroups: [] } };
+
+        const first = followConfigWrite(key, { stores, repository });
+        followConfigWrite(key, { stores, repository });
+        followConfigWrite(key, { stores, repository });
+        release();
+        await first;
+        expect(reads).toBe(2);
+    });
+
+    it('leaves alone a key it does not watch, stores not built yet, and a failed read', async () => {
+        const failing = {
+            async getString() {
+                throw new Error('link closed');
+            }
+        };
+        const lines = [];
+        const log = (line) => lines.push(line);
+        await followConfigWrite(transformKey('VRCX_LocationX'), { stores: {}, repository: failing, log });
+        await followConfigWrite(key, { stores: {}, repository: failing, log });
+        expect(lines).toEqual([]);
+
+        const stores = { generalSettings: { localFavoriteFriendsGroups: ['local:X'] } };
+        await followConfigWrite(key, { stores, repository: failing, log });
+        expect(stores.generalSettings.localFavoriteFriendsGroups).toEqual(['local:X']);
+        expect(lines).toHaveLength(1);
     });
 });

@@ -2,7 +2,15 @@
  * [hub] A mirror's automatic sign-out leaves the Hub's session alone.
  */
 
-import { consumeSignOutIntent, createSessionGuard, MAX_RELOADS, SIGN_OUT_INTENT_MS } from '../client/sessionGuard.js';
+import {
+    consumeSignOutIntent,
+    createSessionGuard,
+    MAX_RELOADS,
+    RELOAD_WINDOW_MS,
+    markSignOutIntent,
+    SIGN_OUT_INTENT_MS,
+    signOutPending
+} from '../client/sessionGuard.js';
 
 /** A sessionStorage stand-in. */
 function memoryStorage() {
@@ -106,6 +114,39 @@ describe('mirror sign-out guard', () => {
         expect(reloads).toEqual([0, 1, 2]);
     });
 
+    it('reloads again once the window frees a slot, rather than leaving the mirror for good', async () => {
+        // The friend list failed on a session that works (a 502, a timed-out
+        // call): only a reload loads it, and nothing else asks for one.
+        setHubMode(HubMode.MIRROR);
+        let time = 0;
+        const storage = memoryStorage();
+        storage.setItem('vrcx-hub-recovery-reloads', JSON.stringify([0, 0, 0]));
+        const store = fakeAuthStore();
+        const clock = manualTimers();
+        const reloads = [];
+        const logged = [];
+        const guard = createSessionGuard({
+            isHubSessionUsable: async () => true,
+            reload: () => reloads.push(time),
+            log: (message) => logged.push(message),
+            setTimer: clock.setTimer,
+            storage,
+            now: () => time
+        });
+        guard.plugin({ store });
+        await store.handleLogoutEvent();
+        await clock.runNext();
+        await clock.runNext();
+        expect(reloads).toEqual([]);
+        expect(guard.recovering()).toBe(true);
+        expect(clock.timers).toHaveLength(1);
+
+        time += RELOAD_WINDOW_MS + 1;
+        await clock.runNext();
+        expect(reloads).toEqual([RELOAD_WINDOW_MS + 1]);
+        expect(logged.filter((m) => m.includes('reloaded often'))).toHaveLength(1);
+    });
+
     it("marks the person's own Log out so the Hub knows the cookie clear is theirs", async () => {
         setHubMode(HubMode.MIRROR);
         const store = fakeAuthStore();
@@ -114,6 +155,7 @@ describe('mirror sign-out guard', () => {
             isHubSessionUsable: async () => true,
             reload: () => {},
             log: () => {},
+            confirm: async () => true,
             now: () => time
         });
         guard.plugin({ store });
@@ -128,10 +170,61 @@ describe('mirror sign-out guard', () => {
         expect(consumeSignOutIntent(time)).toBe(false);
     });
 
+    it('arms the intent only once the person has confirmed', async () => {
+        setHubMode(HubMode.MIRROR);
+        const store = fakeAuthStore();
+        let time = 1000;
+        let answer = false;
+        const guard = createSessionGuard({
+            isHubSessionUsable: async () => true,
+            reload: () => {},
+            log: () => {},
+            confirm: async () => answer,
+            now: () => time
+        });
+        guard.plugin({ store });
+
+        // Cancelled: nothing armed for a mistyped 2FA code's cookie clear later.
+        await store.logout();
+        expect(store.calls).toEqual([]);
+        time += 5000;
+        expect(signOutPending(time)).toBe(false);
+        expect(consumeSignOutIntent(time)).toBe(false);
+
+        // Confirmed long after the dialog opened: still the person's.
+        const slow = fakeAuthStore();
+        const signOut = slow.handleLogoutEvent;
+        let intentAtSignOut = null;
+        slow.handleLogoutEvent = async () => {
+            intentAtSignOut = signOutPending(time);
+            await signOut();
+        };
+        const slowGuard = createSessionGuard({
+            isHubSessionUsable: async () => true,
+            reload: () => {},
+            log: () => {},
+            confirm: async () => {
+                time += SIGN_OUT_INTENT_MS + 1;
+                return true;
+            },
+            now: () => time
+        });
+        slowGuard.plugin({ store: slow });
+        await slow.logout();
+        expect(slow.calls).toEqual(['signed out']);
+        expect(intentAtSignOut).toBe(true);
+        expect(consumeSignOutIntent(time)).toBe(true);
+    });
+
     it('still signs out when the person asks to, which signs the Hub out as documented', async () => {
         setHubMode(HubMode.MIRROR);
         const store = fakeAuthStore();
-        const guard = createSessionGuard({ isHubSessionUsable: async () => true, reload: () => {}, log: () => {} });
+        const guard = createSessionGuard({
+            isHubSessionUsable: async () => true,
+            reload: () => {},
+            log: () => {},
+            confirm: async () => true
+        });
         guard.plugin({ store });
 
         await store.logout();
@@ -177,6 +270,7 @@ describe('mirror sign-out guard on a real Pinia store', () => {
             isHubSessionUsable: async () => false,
             reload: () => {},
             log: () => {},
+            confirm: async () => true,
             setTimer: () => {}
         });
         // Registered before the app installs Pinia, as initMirrorMode does.
@@ -193,5 +287,39 @@ describe('mirror sign-out guard on a real Pinia store', () => {
 
         await auth.logout();
         expect(calls).toEqual(['signed out']);
+    });
+});
+
+describe("the resume watch during the person's Log out", () => {
+    beforeEach(() => {
+        // The tests above leave a confirmed Log out's intent armed.
+        consumeSignOutIntent();
+    });
+
+    afterEach(async () => {
+        const { hubClientState } = await import('../client/mirrorMode.js');
+        hubClientState.active = false;
+        hubClientState.hubSignedIn = false;
+        delete globalThis.$pinia;
+        consumeSignOutIntent();
+    });
+
+    it('does not sign this window back in between the sign-out and its cookie clear', async () => {
+        const { hubClientState, resumeDue } = await import('../client/mirrorMode.js');
+        const { watchState } = await import('../../services/watchState.js');
+        hubClientState.active = true;
+        hubClientState.hubSignedIn = true;
+        globalThis.$pinia = { auth: {} };
+        expect(watchState.isLoggedIn).toBe(false);
+        const time = Date.now();
+        expect(resumeDue(time)).toBe(true);
+
+        // Confirmed: upstream's runLogoutFlow has marked the window signed
+        // out and is still saving the user before it clears the cookies.
+        markSignOutIntent(time);
+        expect(resumeDue(time + 1000)).toBe(false);
+        // Not for ever, though: a sign-out that failed before its clear
+        // leaves the watch working again.
+        expect(resumeDue(time + SIGN_OUT_INTENT_MS)).toBe(true);
     });
 });

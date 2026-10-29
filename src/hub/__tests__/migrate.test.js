@@ -9,6 +9,7 @@
 
 import { Buffer } from 'node:buffer';
 import {
+    copyFileSync,
     existsSync,
     mkdirSync,
     mkdtempSync,
@@ -20,13 +21,15 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 
 import { createAdminHandler } from '../server/adminHandler.js';
+import { copyDatabaseInChild } from '../server/databaseCopy.js';
 import { createHubConnection } from '../client/connection.js';
 import { createHubServer } from '../server/wsServer.js';
 import { createInteropHandler } from '../server/interopHandler.js';
 import { AdminOp } from '../shared/protocol.js';
-import { applyPendingImport, readLastImport, readPendingImport } from '../server/pendingImport.js';
+import { applyPendingImport, readLastImport, readPendingImport, stagePendingImport } from '../server/pendingImport.js';
 import {
     DATABASE_FILE,
     defaultDataDir,
@@ -47,6 +50,35 @@ import {
 import { buildManifest, isBundleDir, readManifest, validateManifest, writeManifest } from '../migrate/bundle.js';
 import { connectToHub, downloadSnapshot, hubInfo, uploadDatabase } from '../migrate/transfer.js';
 import { normaliseHubUrl, parseCommandLine, resolveHubTarget } from '../migrate/options.js';
+
+/**
+ * Filesystem failures on demand: a directory on "another filesystem", which a
+ * rename into or out of fails with EXDEV, and a disk that is full for copies.
+ */
+const fsFaults = vi.hoisted(() => ({ otherDevice: null, copyFails: false }));
+
+vi.mock('node:fs', async (importOriginal) => {
+    const fs = await importOriginal();
+    const renameSync = (from, to) => {
+        const dir = fsFaults.otherDevice;
+        if (dir && String(from).startsWith(dir) !== String(to).startsWith(dir)) {
+            throw Object.assign(new Error('EXDEV: cross-device link not permitted'), { code: 'EXDEV' });
+        }
+        return fs.renameSync(from, to);
+    };
+    const copyFileSync = (from, to, mode) => {
+        if (fsFaults.copyFails) {
+            throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+        }
+        return fs.copyFileSync(from, to, mode);
+    };
+    return { ...fs, renameSync, copyFileSync, default: { ...fs.default, renameSync, copyFileSync } };
+});
+
+afterEach(() => {
+    fsFaults.otherDevice = null;
+    fsFaults.copyFails = false;
+});
 
 const TOKEN = 'migrate-test-token-0123456789';
 const USER_ID = 'usr_1258d274-5faa-400b-ad8f-f93771a4bd0f';
@@ -173,7 +205,7 @@ describe('data directory helpers', () => {
         expect(describeDataDir(hub).kind).toBe('hub');
     });
 
-    it('replaces a database keeping the old one and dropping its sidecars', async () => {
+    it('replaces a database keeping the old one and its sidecars', async () => {
         const dir = scratch('replace');
         const live = join(dir, DATABASE_FILE);
         (await createVrcxDatabase(live, { rows: 1 })).close();
@@ -185,10 +217,105 @@ describe('data directory helpers', () => {
         const { backupPath } = replaceDatabase(live, incoming, { tag: 'test' });
         expect(backupPath).toMatch(/backups[\\/]VRCX\.sqlite3\..*\.test\.bak$/);
         expect(existsSync(backupPath)).toBe(true);
+        expect(readFileSync(`${backupPath}-wal`, 'utf8')).toBe('stale');
         expect(existsSync(`${live}-wal`)).toBe(false);
         expect(existsSync(`${live}-shm`)).toBe(false);
+        expect(existsSync(`${live}.incoming`)).toBe(false);
         expect(existsSync(incoming)).toBe(true); // copy, not move
         expect(await countFeedRows(live)).toBe(5);
+    });
+
+    it('keeps a log that was never checkpointed with the backup', async () => {
+        // The files as an unclean exit leaves them: the newest row only in the -wal.
+        const writerPath = join(scratch('replace-wal-writer'), DATABASE_FILE);
+        const writer = await createVrcxDatabase(writerPath, { rows: 1 });
+        writer.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+        writer.exec('PRAGMA wal_autocheckpoint = 0');
+        writer.prepare(`INSERT INTO ${USER_PREFIX}_feed_gps (created_at, location) VALUES (?, ?)`).run('t', 'after');
+        const live = join(scratch('replace-wal'), DATABASE_FILE);
+        for (const suffix of ['', '-wal', '-shm']) {
+            copyFileSync(`${writerPath}${suffix}`, `${live}${suffix}`);
+        }
+        writer.close();
+        const incoming = join(scratch('replace-wal-incoming'), DATABASE_FILE);
+        (await createVrcxDatabase(incoming, { rows: 5 })).close();
+
+        const { backupPath } = replaceDatabase(live, incoming, { tag: 'test' });
+        const { DatabaseSync } = await loadSqlite();
+        const backup = new DatabaseSync(backupPath);
+        try {
+            expect(Number(backup.prepare(`SELECT count(*) AS n FROM ${USER_PREFIX}_feed_gps`).get().n)).toBe(2);
+        } finally {
+            backup.close();
+        }
+    });
+
+    it('leaves the live database where it is when the copy fails', async () => {
+        const dir = scratch('replace-full');
+        const live = join(dir, DATABASE_FILE);
+        (await createVrcxDatabase(live, { rows: 1 })).close();
+        const incoming = join(dir, 'incoming.sqlite3');
+        (await createVrcxDatabase(incoming, { rows: 5 })).close();
+
+        fsFaults.copyFails = true;
+        expect(() => replaceDatabase(live, incoming, { tag: 'test' })).toThrow(/ENOSPC/);
+        fsFaults.copyFails = false;
+        expect(await countFeedRows(live)).toBe(1);
+        expect(existsSync(join(dir, 'backups'))).toBe(false);
+        expect(existsSync(`${live}.incoming`)).toBe(false);
+    });
+});
+
+describe("the Hub's copy of its own database", () => {
+    const entry = fileURLToPath(new URL('../migrate/snapshotChild.js', import.meta.url));
+
+    it('is made by a child process while this one keeps running', async () => {
+        const dir = scratch('child-copy');
+        const live = join(dir, DATABASE_FILE);
+        const writer = await createVrcxDatabase(live, { rows: 1500 });
+        let ticks = 0;
+        const ticker = setInterval(() => ticks++, 5);
+        try {
+            const copy = join(dir, 'copy', DATABASE_FILE);
+            await copyDatabaseInChild(live, copy, { entry });
+            expect(ticks).toBeGreaterThan(0);
+            expect(existsSync(`${copy}-wal`)).toBe(false);
+            expect(await countFeedRows(copy)).toBe(1500);
+        } finally {
+            clearInterval(ticker);
+            writer.close();
+        }
+    });
+
+    it('fails with the reason the child gave', async () => {
+        const dir = scratch('child-copy-bad');
+        const notADatabase = join(dir, 'notes.txt');
+        writeFileSync(notADatabase, 'hello');
+        await expect(copyDatabaseInChild(notADatabase, join(dir, 'copy.sqlite3'), { entry })).rejects.toThrow(
+            /exited with 1: .*is not a SQLite database/
+        );
+    });
+
+    it('leaves nothing behind in backups/ when it fails', async () => {
+        const configDir = scratch('child-copy-admin');
+        const databasePath = join(configDir, DATABASE_FILE);
+        (await createVrcxDatabase(databasePath, { rows: 1 })).close();
+        const handleAdmin = createAdminHandler({
+            configDir,
+            databasePath,
+            hubVersion: 'test-hub',
+            expectedSchemaVersion: 17,
+            getStatus: () => ({}),
+            liveDatabase: {
+                inspect: async () => ({}),
+                copyTo: async () => {
+                    throw new Error('Database copy exited with 1: disk full');
+                }
+            }
+        });
+
+        await expect(handleAdmin(AdminOp.SNAPSHOT_BEGIN, {})).rejects.toThrow(/disk full/);
+        expect(readdirSync(join(configDir, 'backups')).filter((name) => name.startsWith('.snapshot-'))).toEqual([]);
     });
 });
 
@@ -320,6 +447,61 @@ describe('pending import', () => {
         expect(result.reason).toMatch(/digest/);
         expect(await countFeedRows(databasePath)).toBe(1);
         expect(readdirSync(configDir).some((name) => name.startsWith('import-pending.rejected-'))).toBe(true);
+    });
+
+    /**
+     * A Hub whose VRCX.json puts the database on another filesystem than its
+     * config directory, where uploads are staged, with an import staged.
+     *
+     * @param {string} name
+     * @returns {Promise<{ configDir: string, databasePath: string }>}
+     */
+    async function relocatedHubWithImport(name) {
+        const configDir = scratch(`${name}-config`);
+        const databaseDir = scratch(`${name}-ssd`);
+        writeStorage(configDir, { VRCX_DatabaseLocation: join(databaseDir, 'live.sqlite3') });
+        const databasePath = resolveDatabasePath(configDir);
+        (await createVrcxDatabase(databasePath, { rows: 1 })).close();
+
+        const partFile = join(configDir, 'upload.part');
+        (await createVrcxDatabase(partFile, { rows: 7 })).close();
+        stagePendingImport(configDir, {
+            id: name,
+            partFile,
+            bytes: statSync(partFile).size,
+            sha256: await sha256File(partFile),
+            manifest: {}
+        });
+        fsFaults.otherDevice = databaseDir;
+        return { configDir, databasePath };
+    }
+
+    it('applies an import onto a database on another filesystem', async () => {
+        const { configDir, databasePath } = await relocatedHubWithImport('apply-exdev');
+
+        const result = await applyPendingImport({ configDir, databasePath });
+        expect(result.applied).toBe(true);
+        expect(await countFeedRows(databasePath)).toBe(7);
+        expect(await countFeedRows(result.backupPath)).toBe(1);
+        expect(existsSync(join(configDir, 'import-pending'))).toBe(false);
+        expect(existsSync(`${databasePath}.incoming`)).toBe(false);
+    });
+
+    it('sets aside an import it cannot put in place, and starts on the old database', async () => {
+        const { configDir, databasePath } = await relocatedHubWithImport('apply-full');
+        fsFaults.copyFails = true;
+
+        const log = [];
+        const result = await applyPendingImport({ configDir, databasePath, log: (m) => log.push(m) });
+        expect(result).toMatchObject({ applied: false, reason: expect.stringMatching(/ENOSPC/) });
+        fsFaults.copyFails = false;
+        expect(await countFeedRows(databasePath)).toBe(1);
+        expect(existsSync(`${databasePath}.incoming`)).toBe(false);
+        const rejected = readdirSync(configDir).find((name) => name.startsWith('import-pending.rejected-'));
+        expect(existsSync(join(configDir, rejected, DATABASE_FILE))).toBe(true);
+        expect(log.filter((line) => /rejected/.test(line))).toHaveLength(1);
+        // The next boot finds nothing to do, rather than failing again.
+        expect(await applyPendingImport({ configDir, databasePath })).toBeNull();
     });
 });
 

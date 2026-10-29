@@ -81,11 +81,14 @@ export class HubRejectedError extends Error {
  * @property {string} token
  * @property {string} [clientName]
  * @property {(event: string, data: any) => void} [onEvent]
+ * @property {(kind: string, data: any) => void} [onUplinkHandled] - the Hub has handled one of our
+ *   uplinks; it echoes uplinks to every client but the sender, so this is where the sender handles its own
  * @property {(state: string, detail?: any) => void} [onStateChange]
  * @property {boolean} [autoReconnect]
  * @property {typeof WebSocket} [WebSocketImpl]
  * @property {number} [pingIntervalMs]
  * @property {number} [livenessTimeoutMs]
+ * @property {string} [clientId] - defaults to `CLIENT_ID`; tests stand in for a second machine with it
  */
 
 /**
@@ -97,11 +100,13 @@ export function createHubConnection(options) {
         token,
         clientName = 'vrcx-client',
         onEvent = () => {},
+        onUplinkHandled = () => {},
         onStateChange = () => {},
         autoReconnect = true,
         WebSocketImpl = globalThis.WebSocket,
         pingIntervalMs = PING_INTERVAL_MS,
-        livenessTimeoutMs = LIVENESS_TIMEOUT_MS
+        livenessTimeoutMs = LIVENESS_TIMEOUT_MS,
+        clientId = CLIENT_ID
     } = options;
 
     /** @type {WebSocket | null} */
@@ -129,6 +134,8 @@ export function createHubConnection(options) {
     const pending = new Map();
     /** @type {Map<number, {kind: string, data: any}>} sent, in order, not yet acknowledged */
     const unackedUplinks = new Map();
+    /** Whether `unackedUplinks` has gone out again on the current link. */
+    let unackedResent = true;
     let pingTimer = null;
     let lastHeardAt = 0;
     /** Resolved once the current attempt reaches `welcome`. */
@@ -249,10 +256,13 @@ export function createHubConnection(options) {
                 welcomeInfo = frame.p ?? {};
                 reconnectAttempts = 0;
                 clearHandshakeTimer();
-                // Before anything new goes up: these are older.
-                resendUnackedUplinks();
+                unackedResent = false;
                 startPinging();
+                // The listener may re-send what is unacknowledged at the
+                // point it chooses (`client/uplink.js#notifyUplinkReady`)...
                 setState(ConnectionState.READY, welcomeInfo);
+                // ...and if it did not, it goes now.
+                resendUnacked();
                 handshake?.resolve(welcomeInfo);
                 handshake = null;
                 break;
@@ -289,11 +299,18 @@ export function createHubConnection(options) {
                 break;
 
             case FrameType.UPLINK_ACK:
-                for (const number of unackedUplinks.keys()) {
+                // Sent once the Hub has handled them, which is when this
+                // machine handles its own copy: the Hub does not echo them back.
+                for (const [number, { kind, data }] of unackedUplinks) {
                     if (number > frame.p?.u) {
                         break;
                     }
                     unackedUplinks.delete(number);
+                    try {
+                        onUplinkHandled(kind, data);
+                    } catch (err) {
+                        console.error('[hub] Failed to handle an acknowledged uplink:', err);
+                    }
                 }
                 break;
 
@@ -302,7 +319,16 @@ export function createHubConnection(options) {
         }
     }
 
-    function resendUnackedUplinks() {
+    /**
+     * Send again what the Hub has not acknowledged, once per link and before
+     * any numbered uplink that is newer: the Hub drops a number lower than
+     * one it has already taken.
+     */
+    function resendUnacked() {
+        if (unackedResent) {
+            return;
+        }
+        unackedResent = true;
         for (const [number, { kind, data }] of unackedUplinks) {
             sendSealed({ t: FrameType.UPLINK, p: { kind, data, u: number } }).catch((err) => {
                 console.error('[hub] Failed to re-send an uplink:', err);
@@ -412,7 +438,7 @@ export function createHubConnection(options) {
         socket.onopen = () => {
             const hello = {
                 t: FrameType.HELLO,
-                p: { protocol: PROTOCOL_VERSION, client: clientName, clientNonce, clientId: CLIENT_ID }
+                p: { protocol: PROTOCOL_VERSION, client: clientName, clientNonce, clientId }
             };
             const encoded = encodeFrame(hello);
             socket.send(encoded);
@@ -462,7 +488,7 @@ export function createHubConnection(options) {
 
         /** @returns {string} this process's stable client id */
         get clientId() {
-            return CLIENT_ID;
+            return clientId;
         },
 
         /**
@@ -535,14 +561,27 @@ export function createHubConnection(options) {
          * acknowledges it, and sent again after a reconnect, so a link that
          * died under it does not lose it either.
          *
+         * `once` sends a frame without a number: not kept, not acknowledged,
+         * and taken by the Hub as it comes, so it can go ahead of what is
+         * waiting to be re-sent. For a game state that is re-announced on
+         * every `ready` anyway.
+         *
          * @param {string} kind
          * @param {any} data
+         * @param {{ once?: boolean }} [opts]
          * @returns {boolean} false when the link is not ready
          */
-        uplink(kind, data) {
+        uplink(kind, data, { once = false } = {}) {
             if (state !== ConnectionState.READY || !socket) {
                 return false;
             }
+            if (once) {
+                sendSealed({ t: FrameType.UPLINK, p: { kind, data } }).catch((err) => {
+                    console.error('[hub] Failed to uplink:', err);
+                });
+                return true;
+            }
+            resendUnacked();
             const number = ++uplinkNumber;
             unackedUplinks.set(number, { kind, data });
             if (unackedUplinks.size > UNACKED_UPLINK_LIMIT) {
@@ -555,6 +594,9 @@ export function createHubConnection(options) {
             });
             return true;
         },
+
+        /** Send again, now, what the Hub has not acknowledged; see `uplink()`. */
+        resendUnacked,
 
         close() {
             closedByUs = true;

@@ -10,6 +10,7 @@
 
 import { startHubRuntime } from '../bootstrap/core.js';
 import { diagnoseVrchatReachability } from '../server/networkCheck.js';
+import { createSignInGate } from '../server/signInAuthority.js';
 import { watchState } from '../../services/watchState.js';
 import { wsState } from '../../services/websocket.js';
 import configRepository from '../../services/config';
@@ -383,6 +384,106 @@ describe('sign-in after a restart in the signed-out state', () => {
         const { stores, calls } = fakeStores([null]);
         expect(await start(stores)).toBe(true);
         expect(calls.autoLogin).toBe(1);
+    });
+});
+
+describe('whom to resume, and whether a person signed out', () => {
+    const signedIn = { status: 200, secondFactor: [], unverified: false };
+
+    it('uses the saved login when a mirror writes lastUserLoggedIn again with no sign-in behind it', async () => {
+        // A mirror that stays signed in runs updateStoredUser from its update
+        // loop. Taken for a client's sign-in, every retry resumed a session
+        // that was not in the jar, and the password was never used again.
+        const { values } = fakeConfigs({});
+        const gate = createSignInGate();
+        const { stores, calls } = fakeStores([null, SILENT, SILENT, SILENT, SILENT, SILENT, SILENT], [null]);
+        await start(stores, { signInGate: gate, retry: { minMs: 20, maxMs: 20, settleMs: 5 } });
+        signOut();
+        values.lastUserLoggedIn = 'usr_x';
+        await until(() => watchState.isLoggedIn);
+        expect(calls.relogin.map((user) => user.user.id)).toEqual(['usr_x']);
+        expect(calls.autoLogin).toBe(1);
+    });
+
+    it('still resumes the session a client really signed in with', async () => {
+        const { values } = fakeConfigs({});
+        const gate = createSignInGate();
+        const { stores, calls } = fakeStores([null, null]);
+        await start(stores, { signInGate: gate });
+        signOut();
+        gate.note('sign-in', signedIn);
+        values.lastUserLoggedIn = 'usr_x';
+        await until(() => watchState.isLoggedIn);
+        expect(calls.relogin).toHaveLength(0);
+        expect(calls.autoLogin).toBe(2);
+    });
+
+    it('resumes from the saved login when the start-up re-login erased lastUserLoggedIn', async () => {
+        const { writes } = fakeConfigs({ lastUserLoggedIn: 'usr_x' });
+        const { stores, calls } = fakeStores([SILENT, SILENT, SILENT]);
+        const inner = stores.auth.autoLoginAfterMounted;
+        stores.auth.autoLoginAfterMounted = async () => {
+            // Upstream's own gate.
+            if ((await configRepository.getString('lastUserLoggedIn')) === null) {
+                return;
+            }
+            // Its re-login after the 401 got a 502, and its sign-out on
+            // failure removed lastUserLoggedIn; the Hub was never signed in.
+            await configRepository.remove('lastUserLoggedIn');
+            return inner();
+        };
+        await start(stores);
+        await until(() => watchState.isLoggedIn);
+        expect(calls.relogin.map((user) => user.user.id)).toEqual(['usr_x']);
+        // A restart before that would have known whom to resume, too.
+        expect(writes).toContain('set VRCX_hubResumeUser=usr_x');
+    });
+
+    it('uses the saved login when a mirror wrote lastUserLoggedIn back right after a failed start-up re-login', async () => {
+        const { values } = fakeConfigs({ lastUserLoggedIn: 'usr_x' });
+        const gate = createSignInGate();
+        const { stores, calls } = fakeStores([SILENT, SILENT, SILENT, SILENT, SILENT, SILENT]);
+        stores.auth.loginForm = { lastUserLoggedIn: 'usr_x' };
+        const inner = stores.auth.autoLoginAfterMounted;
+        stores.auth.autoLoginAfterMounted = async () => {
+            // The re-login after the 401 failed and signed out, which empties
+            // loginForm and the row; a mirror's update loop wrote the row back
+            // before the next attempt looked.
+            stores.auth.loginForm.lastUserLoggedIn = '';
+            values.lastUserLoggedIn = 'usr_x';
+            return inner();
+        };
+        await start(stores, { signInGate: gate });
+        await until(() => watchState.isLoggedIn);
+        expect(calls.relogin.map((user) => user.user.id)).toEqual(['usr_x']);
+        expect(calls.autoLogin).toBe(1);
+    });
+
+    it("keeps a person's sign-out where a restart finds it", async () => {
+        const { values } = fakeConfigs({});
+        const gate = createSignInGate();
+        const { stores } = fakeStores([null]);
+        await start(stores, { signInGate: gate });
+        gate.noteSignOutByPerson();
+        signOut();
+        expect(values).toEqual({ VRCX_hubSignedOutByPerson: 'true' });
+    });
+
+    it('stays signed out after a restart, whatever lastUserLoggedIn says, until someone signs in', async () => {
+        const { values } = fakeConfigs({ VRCX_hubSignedOutByPerson: 'true', lastUserLoggedIn: 'usr_x' });
+        const gate = createSignInGate();
+        const { stores, calls } = fakeStores([null]);
+        const log = [];
+        await start(stores, { signInGate: gate, log: (line) => log.push(line) });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        expect(calls.autoLogin).toBe(0);
+        expect(calls.relogin).toHaveLength(0);
+        expect(log).toContain('Signed out from a client; waiting for someone to sign in from a client');
+
+        gate.note('sign-in', signedIn);
+        await until(() => watchState.isLoggedIn);
+        expect(calls.autoLogin).toBe(1);
+        expect(values).not.toHaveProperty('VRCX_hubSignedOutByPerson');
     });
 });
 

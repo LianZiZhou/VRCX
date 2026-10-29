@@ -27,20 +27,42 @@ export async function replayGameLogBacklog(entries, addEntry) {
 }
 
 /**
+ * Raw game log lines, one finished before the next starts, for the same
+ * reason as the backlog: one frame can hold a `location` and the joins after
+ * it (a reconnect flushes everything that waited as one frame, and a Linux
+ * poll sends a whole tick). Started all at once, the joins went into the
+ * previous instance's list and the old instance was closed twice.
+ *
+ * @param {string[]} lines - raw JSON strings, exactly as LogWatcher produced them
+ * @param {(line: string) => Promise<unknown> | unknown} addEvent - `addGameLogEvent`
+ * @returns {Promise<void>}
+ */
+export async function replayGameLogLines(lines, addEvent) {
+    for (const line of Array.isArray(lines) ? lines : []) {
+        await addEvent(line);
+    }
+}
+
+/**
  * A queue that runs each piece of work after the previous one has finished,
  * so a backlog that is still being replayed is not overtaken by live lines.
  * A failure is reported and does not hold up what comes after it.
  *
+ * `drain()` settles once everything queued so far has, so a shutdown can
+ * finish what it took before it goes.
+ *
  * @param {(label: string, err: unknown) => void} onError
- * @returns {(label: string, work: () => unknown) => Promise<void>}
+ * @returns {((label: string, work: () => unknown) => Promise<void>) & { drain: () => Promise<void> }}
  */
 export function createOrderedQueue(onError) {
     let tail = Promise.resolve();
-    return (label, work) => {
+    const run = (label, work) => {
         tail = tail.then(work).then(
             () => {},
             (err) => onError(label, err)
         );
         return tail;
     };
+    run.drain = () => tail;
+    return run;
 }

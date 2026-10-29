@@ -126,8 +126,13 @@ export function observeHubWrites(fn) {
     hubWriteObserver = fn;
 }
 
-/** How long the Hub remembers an entry it wrote, to drop a second copy of it. */
-const RECENT_ENTRY_MS = 10 * 60 * 1000;
+/**
+ * How long the Hub remembers an entry it wrote, to drop a second copy of it,
+ * counted from when the write finished. Two diffs of one change land seconds
+ * apart; a longer hold drops the same change made again (a bio set back and
+ * forth), which is a real row.
+ */
+const RECENT_ENTRY_MS = 30 * 1000;
 /** @type {Map<string, number>} entry key -> when it was written */
 const recentEntries = new Map();
 
@@ -191,6 +196,9 @@ async function hubBroadcastWrite(method, write, self, args) {
         recentEntries.delete(key);
         throw err;
     }
+    // Moved to the end, so the map stays in time order for the sweep.
+    recentEntries.delete(key);
+    recentEntries.set(key, Date.now());
     if (persisted) {
         try {
             hubWriteObserver?.(method, persisted);

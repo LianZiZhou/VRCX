@@ -42,10 +42,19 @@ import { handleHubConnectionState } from './fallback.js';
 import { HubMode, setHubMode } from '../shared/mode.js';
 import { injectPipelineMessage } from '../shared/pipelineRelay.js';
 import { suppressionStats } from './databaseGuard.js';
-import { notifyUplinkReady, replayFromHub, setUplinkSender, uplinkQueueDepth, uplinkStats } from './uplink.js';
+import {
+    notifyUplinkReady,
+    replayFromHub,
+    setUplinkSender,
+    UplinkKind,
+    uplinkQueueDepth,
+    uplinkStats
+} from './uplink.js';
 import { recordSocketMessage, SocketChannel } from './socketInspector.js';
-import { createOrderedQueue, replayGameLogBacklog } from '../shared/gameLogReplay.js';
-import { createSessionGuard } from './sessionGuard.js';
+import { createOrderedQueue, replayGameLogBacklog, replayGameLogLines } from '../shared/gameLogReplay.js';
+import { isEchoedIpc } from '../shared/ipcRouting.js';
+import { createSessionGuard, signOutPending } from './sessionGuard.js';
+import { followConfigWrite } from './configFollow.js';
 import { watchState } from '../../services/watchState.js';
 
 /** How long to wait for a Hub before falling back to standalone. */
@@ -256,6 +265,22 @@ let resumeTimer = null;
 let lastResumeAt = 0;
 
 /**
+ * Whether the resume watch would take over the Hub's session now. Not while
+ * the person's own Log out is under way: upstream marks this window signed
+ * out before it sends the cookie clear, and a take-over in between signed it
+ * back in on the jar about to be cleared (and wrote `lastUserLoggedIn` back).
+ *
+ * @param {number} [now]
+ * @returns {boolean}
+ */
+export function resumeDue(now = Date.now()) {
+    if (!hubClientState.active || !hubClientState.hubSignedIn || watchState.isLoggedIn || signOutPending(now)) {
+        return false;
+    }
+    return Boolean(globalThis.$pinia?.auth) && now - lastResumeAt >= RESUME_RETRY_MS;
+}
+
+/**
  * A mirror on the login page while the Hub is signed in has nothing to sign
  * in to: the session is the Hub's. Upstream would leave it there until the
  * person signs in again, and every way of doing that touched the Hub's
@@ -268,10 +293,7 @@ function startResumeWatch() {
         return;
     }
     resumeTimer = setInterval(async () => {
-        if (!hubClientState.active || !hubClientState.hubSignedIn || watchState.isLoggedIn) {
-            return;
-        }
-        if (!globalThis.$pinia?.auth || Date.now() - lastResumeAt < RESUME_RETRY_MS) {
+        if (!resumeDue()) {
             return;
         }
         lastResumeAt = Date.now();
@@ -307,7 +329,18 @@ async function installSessionGuard(transport) {
                 const user = JSON.parse(result.message);
                 return Boolean(user?.id) && !user.requiresTwoFactorAuth;
             },
-            reload: () => globalThis.location?.reload?.()
+            reload: () => globalThis.location?.reload?.(),
+            confirm: async () => {
+                const [{ useModalStore }, { i18n }] = await Promise.all([
+                    import('../../stores/modal.js'),
+                    import('../../plugins/i18n.js')
+                ]);
+                const { ok } = await useModalStore().confirm({
+                    description: i18n.global.t('confirm.logout'),
+                    title: 'Confirm'
+                });
+                return ok;
+            }
         });
         pinia.use(guard.plugin);
     } catch (err) {
@@ -325,11 +358,16 @@ function storesReady() {
 }
 
 /**
- * @param {{ gameState?: object, pipelineConnected?: boolean, clientCount?: number }} info
+ * @param {{ gameState?: object, pipelineConnected?: boolean, clientCount?: number, loggedIn?: boolean }} info
  */
 function applyHubInfo(info) {
     if (!info) {
         return;
+    }
+    // The welcome says it too: every attach learns the Hub's sign-in afresh,
+    // even when the `session` broadcast that told of a change was missed.
+    if (typeof info.loggedIn === 'boolean') {
+        hubClientState.hubSignedIn = info.loggedIn;
     }
     if (info.gameState) {
         hubClientState.hubGameState = info.gameState;
@@ -383,6 +421,7 @@ export async function initMirrorMode(options) {
             handleHubEvent(event, data);
             onHubEvent(event, data);
         },
+        onUplinkHandled: handleOwnUplink,
         onStateChange: (state, detail) => {
             hubClientState.connectionState = state;
             if (hubClientState.active) {
@@ -423,15 +462,19 @@ export async function initMirrorMode(options) {
     const transport = { call: (c, m, a) => connection.call(c, m, a) };
     globalThis.SQLite = createRemoteSQLite(transport);
     globalThis.WebApi = createRemoteWebApi(transport, localWebApi, {
-        endpointDomain: () => hubClientState.hub?.endpointDomain ?? ''
+        endpointDomain: () => hubClientState.hub?.endpointDomain ?? '',
+        // The Hub is being signed out; its next SESSION says when it is back.
+        onSignOutSent: () => {
+            hubClientState.hubSignedIn = false;
+        }
     });
     if (typeof globalThis.window !== 'undefined') {
         globalThis.window.SQLite = globalThis.SQLite;
         globalThis.window.WebApi = globalThis.WebApi;
     }
 
-    setUplinkSender((kind, data) => {
-        const sent = connection.uplink(kind, data);
+    setUplinkSender((kind, data, opts) => {
+        const sent = connection.uplink(kind, data, opts);
         if (sent) {
             recordSocketMessage(SocketChannel.UPLINK, 'out', data, { type: kind });
         }
@@ -468,7 +511,7 @@ function onReconnected(welcome) {
     hubClientState.reconnects++;
     hubClientState.hub = welcome ?? hubClientState.hub;
     applyHubInfo(welcome);
-    const flushed = notifyUplinkReady();
+    const flushed = notifyUplinkReady({ resendUnacked: () => connection?.resendUnacked() });
     console.info('[hub] Reconnected; re-announced game state and flushed', flushed);
 
     const stores = globalThis.$pinia;
@@ -543,8 +586,10 @@ function replayEcho(event, data) {
     try {
         switch (event) {
             case EventType.GAMELOG:
+                // Each line inside its own replayFromHub(): it only covers the
+                // part of a handler that runs before its first await.
                 inEchoOrder(event, () =>
-                    replayFromHub(() => Promise.all((data ?? []).map((line) => stores.gameLog.addGameLogEvent(line))))
+                    replayGameLogLines(data, (line) => replayFromHub(() => stores.gameLog.addGameLogEvent(line)))
                 );
                 break;
 
@@ -565,6 +610,35 @@ function replayEcho(event, data) {
         }
     } catch (err) {
         console.error(`[hub] Failed to replay a ${event} event from the Hub:`, err);
+    }
+}
+
+/**
+ * The Hub has handled one of this machine's uplinks. It echoes those to
+ * every other client, not back here, so this machine handles its own copy
+ * now, the way it would the echo. The echo used to come back instead, and a
+ * link that dropped before it was sent lost it for good: the machine
+ * running the game kept the previous instance's player list.
+ *
+ * @param {string} kind - one of `UplinkKind`
+ * @param {any} data
+ */
+function handleOwnUplink(kind, data) {
+    let event;
+    if (kind === UplinkKind.GAME_LOG) {
+        event = EventType.GAMELOG;
+    } else if (kind === UplinkKind.GAME_LOG_BACKLOG) {
+        event = EventType.GAMELOG_BACKLOG;
+    } else if (kind === UplinkKind.IPC && isEchoedIpc(data)) {
+        event = EventType.IPC;
+    } else {
+        // Game state and the IPC the Hub does not echo were handled here as they went up.
+        return;
+    }
+    if (bootBuffer.length || !storesReady()) {
+        bufferUntilStoresReady(event, data);
+    } else {
+        replayEcho(event, data);
     }
 }
 
@@ -656,6 +730,11 @@ function handleHubEvent(event, data) {
             if (watchState.isLoggedIn) {
                 globalThis.$pinia?.updateLoop?.setNextCurrentUserRefresh?.(5);
             }
+            break;
+
+        case EventType.CONFIG:
+            // Another client changed a setting; see configFollow.js.
+            void followConfigWrite(data?.key);
             break;
 
         default:

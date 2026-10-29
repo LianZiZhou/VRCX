@@ -17,8 +17,10 @@ import {
     guardCookieJar,
     MAX_SIGN_INS_PER_HOUR,
     MIN_SIGN_IN_GAP_MS,
-    SECOND_FACTOR_WAIT_MS
+    SECOND_FACTOR_WAIT_MS,
+    UNDECIDED_RECHECK_MIN_MS
 } from '../server/signInAuthority.js';
+import { auditSessionChanges, sessionCaller } from '../server/sessionAudit.js';
 
 /**
  * @param {string} name
@@ -213,11 +215,36 @@ describe('sign-in gate', () => {
         gate.settled();
         expect(gate.secondFactorAnswered()).toBe(false);
     });
+
+    it('counts the sign-ins that leave a session in the jar', () => {
+        const gate = createSignInGate();
+        gate.note('sign-in', outcome(200, ['otp']));
+        gate.note('sign-in', outcome(401));
+        gate.note('two-factor verification', { status: 200, secondFactor: [], unverified: true });
+        expect(gate.signInCount()).toBe(0);
+        gate.note('two-factor verification', outcome(200));
+        gate.note('sign-in', outcome(200));
+        expect(gate.signInCount()).toBe(2);
+    });
+
+    it("says when a person's sign-out starts and ends, once each", () => {
+        const gate = createSignInGate();
+        const told = [];
+        gate.onSignedOutByPerson((signedOut) => told.push(signedOut));
+        gate.noteSignOutByPerson();
+        gate.noteSignOutByPerson();
+        gate.settled();
+        gate.settled();
+        gate.noteSignOutByPerson();
+        gate.note('sign-in', outcome(200));
+        expect(told).toEqual([true, false, true, false]);
+    });
 });
 
 describe('session governor', () => {
     /**
-     * @param {{ alive?: () => boolean, jar?: object, reloginGate?: Promise<void> }} [options]
+     * @param {{ alive?: () => boolean | string, jar?: object, reloginGate?: Promise<void>,
+     *           reloginError?: () => Error | null }} [options]
      */
     function setup(options = {}) {
         let time = 0;
@@ -241,6 +268,10 @@ describe('session governor', () => {
                 calls.push(['relogin', user]);
                 if (options.reloginGate) {
                     await options.reloginGate;
+                }
+                const error = options.reloginError?.();
+                if (error) {
+                    throw error;
                 }
             }
         };
@@ -399,12 +430,85 @@ describe('session governor', () => {
     });
 
     it('leaves the session alone when VRChat does not say whether it works', async () => {
-        const { auth, calls, declined, lines } = setup({ alive: () => 'unknown' });
+        const { auth, calls, declined, lines, advance } = setup({ alive: () => 'unknown' });
         await auth.handleAutoLogin();
+        advance(UNDECIDED_RECHECK_MIN_MS);
         await auth.handleLogoutEvent();
         expect(calls).toEqual([]);
         expect(declined).toEqual(['retry friends']);
         expect(lines).toContain('Not signing out: VRChat did not say whether the session still works');
+    });
+
+    it('does not ask VRChat again at once after it would not say, and backs off', async () => {
+        // A 429 on auth/user while other endpoints said 401: every 401 asked
+        // again at once, at the endpoint that was rate-limiting the Hub.
+        const { auth, calls, checks, declined, lines, advance } = setup({ alive: () => 'unknown' });
+        await auth.handleAutoLogin();
+        await auth.handleAutoLogin();
+        await auth.handleLogoutEvent();
+        expect(checks).toHaveLength(1);
+        expect(lines.filter((line) => /did not say whether/.test(line))).toHaveLength(1);
+        // A declined sign-out is still declined, so the friend list is retried.
+        expect(declined).toEqual(['retry friends']);
+
+        advance(UNDECIDED_RECHECK_MIN_MS);
+        await auth.handleAutoLogin();
+        expect(checks).toHaveLength(2);
+        // Twice as long now.
+        advance(UNDECIDED_RECHECK_MIN_MS);
+        await auth.handleAutoLogin();
+        expect(checks).toHaveLength(2);
+        advance(UNDECIDED_RECHECK_MIN_MS);
+        await auth.handleAutoLogin();
+        expect(checks).toHaveLength(3);
+        expect(calls).toEqual([]);
+    });
+
+    it('does not spend the hourly brake on sign-ins VRChat never answered', async () => {
+        let down = true;
+        const reloginError = () => (down ? Object.assign(new Error('Bad Gateway'), { status: 502 }) : null);
+        const { auth, calls, lines, advance } = setup({ alive: () => false, reloginError });
+        for (let i = 0; i < MAX_SIGN_INS_PER_HOUR; i++) {
+            await expect(auth.relogin({ user: { id: 'usr_x' }, loginParams: {} })).rejects.toThrow(/Bad Gateway/);
+            advance(MIN_SIGN_IN_GAP_MS * 2);
+        }
+        expect(lines).toContain(
+            'The password sign-in got no answer from VRChat (502); not counting it against the brake'
+        );
+        down = false;
+        await auth.relogin({ user: { id: 'usr_x' }, loginParams: {} });
+        expect(calls.filter((call) => Array.isArray(call))).toHaveLength(MAX_SIGN_INS_PER_HOUR + 1);
+    });
+
+    it('still counts sign-ins VRChat refused, and keeps the gap after one it did not answer', async () => {
+        const tooMany = Object.assign(new Error('Too Many Requests'), { status: 429 });
+        const { auth, advance } = setup({ alive: () => false, reloginError: () => tooMany });
+        for (let i = 0; i < MAX_SIGN_INS_PER_HOUR; i++) {
+            await expect(auth.relogin({ user: { id: 'usr_x' }, loginParams: {} })).rejects.toThrow(/Too Many/);
+            advance(MIN_SIGN_IN_GAP_MS * 2);
+        }
+        await expect(auth.relogin({ user: { id: 'usr_x' }, loginParams: {} })).rejects.toThrow(
+            /too many password sign-ins/
+        );
+
+        const offline = Object.assign(new Error('Error Message: {}'), { status: 0 });
+        const second = setup({ alive: () => false, reloginError: () => offline });
+        await expect(second.auth.relogin({ user: { id: 'usr_x' }, loginParams: {} })).rejects.toThrow(/Error/);
+        await expect(second.auth.relogin({ user: { id: 'usr_x' }, loginParams: {} })).rejects.toThrow(/Held back/);
+        expect(second.lines).toContain(
+            'Not signing in again yet: the last password sign-in was less than a minute ago'
+        );
+    });
+
+    it('does not sign back in after a person signed the Hub out, whatever lastUserLoggedIn says', async () => {
+        // A mirror that stays signed in writes lastUserLoggedIn again; a
+        // restarted Hub reads it back, and learns of the sign-out from the
+        // session keeper.
+        const { auth, gate, calls, lines } = setup({ alive: () => false });
+        gate.noteSignOutByPerson();
+        await auth.handleAutoLogin();
+        expect(calls.filter((call) => Array.isArray(call))).toEqual([]);
+        expect(lines).toContain('Not signing in again: a person signed the Hub out, and nobody has signed in since');
     });
 
     it('signs out a dead session it may not sign back in to', async () => {
@@ -520,6 +624,66 @@ describe('what a client may do to the session', () => {
         await Promise.all([holding, signing]);
         expect(sent[0]).toEqual(['dropped the dead auth']);
         expect(sent[1][1][0].headers).toEqual({ Authorization: 'Basic x' });
+    });
+
+    it('uses a sign-in that finished while the client waited instead of clearing it', async () => {
+        // isLoggedIn turns true only once upstream's login flow has run, a
+        // while after the sign-in itself, so it is still false here.
+        const lock = createSessionLock();
+        const gate = createSignInGate();
+        const dropSession = vi.fn(async () => {});
+        const next = vi.fn(async () => ({ status: 200 }));
+        const lines = [];
+        const hubSigningIn = deferred();
+        const hubSignIn = lock.run(() => hubSigningIn.promise);
+        const policy = createClientSessionPolicy({
+            lock,
+            gate,
+            hubSignedIn: () => false,
+            dropSession,
+            log: (line) => lines.push(line)
+        });
+        const request = {
+            url: 'https://api.vrchat.cloud/api/1/auth/user',
+            method: 'GET',
+            headers: { Authorization: 'Basic x' }
+        };
+        const call = policy('WebApi', 'Execute', [request], { clientName: 'M' }, next);
+        gate.note('sign-in', outcome(200));
+        hubSigningIn.resolve();
+        await hubSignIn;
+        await call;
+        expect(dropSession).not.toHaveBeenCalled();
+        expect(next.mock.calls[0][0][0].headers).toEqual({});
+        expect(lines).toEqual(['M asked to sign in; the Hub signed in while it waited, answering with its session']);
+    });
+
+    it("checks the Hub's session after a client's 401 as the Hub, not as that client", async () => {
+        // Inside the client's context the Hub's own re-login, and every timer
+        // it started, was logged as the client's: "cookies cleared by Desktop-A".
+        const lines = [];
+        const api = auditSessionChanges({ ClearCookies: () => {} }, { log: (line) => lines.push(line) });
+        const lock = createSessionLock();
+        const checking = [];
+        const signedOut = [];
+        const policy = createClientSessionPolicy({
+            lock,
+            hubSignedIn: () => true,
+            log: () => {},
+            onUnauthorized: () => {
+                checking.push(lock.run(() => api.ClearCookies()));
+            },
+            signOut: async () => signedOut.push(sessionCaller.getStore() ?? 'the Hub')
+        });
+        const request = { url: 'https://api.vrchat.cloud/api/1/users/usr_x/mutuals', method: 'GET' };
+        const dead = { status: 401, message: '{"error":{"message":"\\"Missing Credentials\\""}}' };
+        await sessionCaller.run('Desktop-A', async () => {
+            await policy('WebApi', 'Execute', [request], { clientName: 'Desktop-A' }, async () => dead);
+            await policy('WebApi', 'ClearCookies', [{ userInitiated: true }], { clientName: 'Desktop-A' }, null);
+        });
+        await Promise.all(checking);
+        expect(lines).toEqual(['VRChat cookies cleared by the Hub']);
+        expect(signedOut).toEqual(['the Hub']);
     });
 
     it("tells the Hub when a client's request finds the session gone", async () => {

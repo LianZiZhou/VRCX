@@ -366,6 +366,33 @@ describe('the bio diff belongs to the Hub', () => {
         expect(written).toHaveLength(2);
     });
 
+    it('logs a bio change made again after it was reverted', async () => {
+        vi.useFakeTimers();
+        try {
+            const written = [];
+            const guarded = guardDatabase({
+                async addBioToDatabase(entry) {
+                    written.push(entry);
+                    return { ...entry, rowId: written.length };
+                }
+            });
+            setHubMode(HubMode.HUB);
+            const base = { userId: 'usr_flip', bioLinks: [], previousBioLinks: [] };
+
+            // A mirror opens the profile each time the friend flips it.
+            await guarded.addBioToDatabase({ ...base, bio: 'B', previousBio: 'A' });
+            vi.advanceTimersByTime(3 * 60 * 1000);
+            await guarded.addBioToDatabase({ ...base, bio: 'A', previousBio: 'B' });
+            vi.advanceTimersByTime(3 * 60 * 1000);
+            const third = await guarded.addBioToDatabase({ ...base, bio: 'B', previousBio: 'A' });
+
+            expect(third).toMatchObject({ rowId: 3 });
+            expect(written).toHaveLength(3);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it('still suppresses a mirror bio row', async () => {
         const guarded = guardDatabase({
             async addBioToDatabase() {

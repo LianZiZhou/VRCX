@@ -123,10 +123,13 @@ function defaultPusher(json) {
  * @returns {{ raw: string, truncated: boolean }}
  */
 function cut(raw) {
-    return {
-        raw: raw.length > INSPECTOR_MAX_RAW ? raw.slice(0, INSPECTOR_MAX_RAW) : raw,
-        truncated: raw.length > INSPECTOR_MAX_RAW
-    };
+    if (raw.length <= INSPECTOR_MAX_RAW) {
+        return { raw, truncated: false };
+    }
+    // A plain slice is a V8 sliced string, which keeps its whole parent alive:
+    // a ring of cut 2 MB frames held 2 MB each. Concatenating first makes the
+    // kept part a string of its own.
+    return { raw: (' ' + raw.slice(0, INSPECTOR_MAX_RAW)).slice(1), truncated: true };
 }
 
 /**

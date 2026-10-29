@@ -11,6 +11,8 @@
 
 import { GlobalRegistrator } from '@happy-dom/global-registrator';
 
+import { installSocketKeepAlive } from './socketKeepAlive.js';
+
 let registered = false;
 
 /**
@@ -36,6 +38,8 @@ export function installDom() {
         }
     });
 
+    // A pipeline that died silently must close, as it would in Chromium.
+    installSocketKeepAlive();
     installExtraGlobals();
 }
 

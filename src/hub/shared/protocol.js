@@ -19,7 +19,9 @@
  *      health and API endpoint.
  *   3  `feed` events; the bio diff is the Hub's, and a mirror no longer runs
  *      its own (`shared/derivedWrites.js#MIRROR_ANSWERED_READS`). Numbered,
- *      acknowledged uplinks (`uplink-ack`); clients ping the Hub.
+ *      acknowledged uplinks (`uplink-ack`), acknowledged once handled; the
+ *      Hub echoes an uplink to every client but its sender, which handles
+ *      its own copy on the acknowledgement. Clients ping the Hub.
  */
 export const PROTOCOL_VERSION = 3;
 
@@ -51,13 +53,15 @@ export const FrameType = {
     EVENT: 'event',
     /**
      * client -> hub: locally-sourced data (gamelog lines, photon, game state),
-     * numbered `u` per client process
+     * numbered `u` per client process. One without a number is taken as it
+     * comes and not acknowledged: the game state re-announced on `ready`.
      */
     UPLINK: 'uplink',
     /**
-     * hub -> client: every `uplink` up to `u` has been taken. The client keeps
-     * what is not acknowledged and sends it again after a reconnect; the Hub
-     * drops a number it has already taken.
+     * hub -> client: every `uplink` up to `u` has been handled (processed and
+     * echoed to the other clients). The client then handles its own copy; it
+     * keeps what is not acknowledged and sends it again after a reconnect,
+     * and the Hub drops a number it has already taken.
      */
     UPLINK_ACK: 'uplink-ack',
     /** client -> hub: a maintenance operation (see `AdminOp`); answered with result/error */
@@ -69,7 +73,7 @@ export const FrameType = {
 export const EventType = {
     /** raw VRChat pipeline message, fed to handlePipeline() on each client */
     PIPELINE: 'pipeline',
-    /** raw game log lines the Hub has processed and persisted, echoed to every client */
+    /** raw game log lines the Hub has processed and persisted, echoed to every client but the sender */
     GAMELOG: 'gamelog',
     /**
      * Parsed game log entries from a client's start-up backlog (the part of
@@ -98,7 +102,12 @@ export const EventType = {
      * pipeline (a bio change, from a profile response), as the insert
      * returned it. See `shared/derivedWrites.js#HUB_BROADCAST_WRITES`.
      */
-    FEED: 'feed'
+    FEED: 'feed',
+    /**
+     * `{ key }`: another client wrote this watched `configs` key (the key
+     * only, never the value). See `client/configFollow.js`.
+     */
+    CONFIG: 'config'
 };
 
 /**

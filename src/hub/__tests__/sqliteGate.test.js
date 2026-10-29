@@ -184,6 +184,66 @@ describe('sqlite gate', () => {
         expect(gate.stats.forcedRollbacks).toBe(1);
         expect(gate.holder).toBeNull();
     });
+
+    it('refuses the rest of a transaction the lease timer rolled back', async () => {
+        const native = createFakeNative();
+        let fire;
+        const gate = createSqliteGate(native, {
+            setTimer: (fn) => {
+                fire = fn;
+                return 1;
+            },
+            clearTimer: () => {},
+            log: () => {}
+        });
+        const m = gate.forOwner('m');
+        await m.ExecuteNonQuery('BEGIN', null);
+        await m.ExecuteNonQuery('DELETE FROM s WHERE user_id = 1', null);
+        // The owner stalled past the lease; its link is still open.
+        await fire();
+
+        // Run on their own, these would autocommit over the restored rows.
+        await expect(m.ExecuteNonQuery('INSERT OR REPLACE INTO s VALUES (1)', null)).rejects.toThrow(/rolled back/);
+        await expect(m.ExecuteNonQuery('COMMIT', null)).rejects.toThrow(/rolled back/);
+        expect(native.statements).toEqual(['BEGIN', 'DELETE FROM s WHERE user_id = 1', 'ROLLBACK']);
+
+        // Once told, the owner is back to normal.
+        await m.ExecuteNonQuery('INSERT INTO t VALUES (2)', null);
+        expect(native.statements.at(-1)).toBe('INSERT INTO t VALUES (2)');
+    });
+
+    it("answers the owner's own ROLLBACK after a forced one, and lets a new BEGIN start clean", async () => {
+        const native = createFakeNative();
+        let fire;
+        const gate = createSqliteGate(native, {
+            setTimer: (fn) => {
+                fire = fn;
+                return 1;
+            },
+            clearTimer: () => {},
+            log: () => {}
+        });
+        const m = gate.forOwner('m');
+        await m.ExecuteNonQuery('BEGIN', null);
+        await fire();
+        await expect(m.ExecuteNonQuery('ROLLBACK', null)).resolves.toBe(0);
+        expect(native.statements).toEqual(['BEGIN', 'ROLLBACK']);
+
+        // Rolled back again, and this time the owner simply starts over.
+        await m.ExecuteNonQuery('BEGIN', null);
+        await fire();
+        await m.ExecuteNonQuery('BEGIN', null);
+        await m.ExecuteNonQuery('INSERT INTO t VALUES (3)', null);
+        expect(gate.holder).toBe('m');
+        expect(native.statements).toEqual([
+            'BEGIN',
+            'ROLLBACK',
+            'BEGIN',
+            'ROLLBACK',
+            'BEGIN',
+            'INSERT INTO t VALUES (3)'
+        ]);
+    });
 });
 
 describe('a lease whose owner went away', () => {
@@ -215,7 +275,56 @@ describe('a lease whose owner went away', () => {
         expect(native.statements).toEqual(['BEGIN']);
     });
 
-    it('never drops a lease the next owner took while a forced rollback was running', async () => {
+    it('does not hand the lease to a BEGIN whose caller left while it waited', async () => {
+        const native = createFakeNative();
+        const gate = createSqliteGate(native);
+        let cAlive = true;
+        const a = gate.forOwner('client-a');
+        const c = gate.forOwner('client-c', { live: () => cAlive });
+
+        await a.ExecuteNonQuery('BEGIN', null);
+        const staleBegin = c.ExecuteNonQuery('BEGIN', null);
+        const staleWrite = c.ExecuteNonQuery('INSERT INTO memos VALUES (1)', null);
+        staleBegin.catch(() => {});
+        staleWrite.catch(() => {});
+        await settle();
+
+        // C's link closes; abandoning it does nothing, since A holds the lease.
+        cAlive = false;
+        await gate.abandon('client-c');
+        expect(gate.holder).toBe('client-a');
+
+        await a.ExecuteNonQuery('COMMIT', null);
+        await expect(staleBegin).rejects.toThrow(/went away/);
+        await expect(staleWrite).rejects.toThrow(/went away/);
+        expect(gate.holder).toBeNull();
+        expect(native.statements).toEqual(['BEGIN', 'COMMIT']);
+    });
+
+    it("refuses a closed link's statement that wakes inside its own new link's transaction", async () => {
+        const native = createFakeNative();
+        const gate = createSqliteGate(native);
+        let oldLinkAlive = true;
+        const a = gate.forOwner('client-a');
+        const oldLink = gate.forOwner('client-c', { live: () => oldLinkAlive });
+        const newLink = gate.forOwner('client-c');
+
+        await a.ExecuteNonQuery('BEGIN', null);
+        const stale = oldLink.ExecuteNonQuery('INSERT INTO memos VALUES (1)', null);
+        stale.catch(() => {});
+        await settle();
+        oldLinkAlive = false;
+        // Back on a new link before A finishes: the same owner, a new caller.
+        const fresh = newLink.ExecuteNonQuery('BEGIN', null);
+        await a.ExecuteNonQuery('COMMIT', null);
+        await fresh;
+
+        await expect(stale).rejects.toThrow(/went away/);
+        expect(gate.holder).toBe('client-c');
+        expect(native.statements).toEqual(['BEGIN', 'COMMIT', 'BEGIN']);
+    });
+
+    it('never drops a lease the next owner took after a forced rollback', async () => {
         let rollback;
         const native = createFakeNative();
         native.ExecuteNonQuery = async (sql) => {
@@ -241,11 +350,15 @@ describe('a lease whose owner went away', () => {
         await a.ExecuteNonQuery('BEGIN', null);
         timers[0]();
         await settle();
-        // A's own COMMIT lands while the forced rollback is out; B takes the lease.
-        await a.ExecuteNonQuery('COMMIT', null);
-        await b.ExecuteNonQuery('BEGIN', null);
-        expect(gate.holder).toBe('b');
+        // A's own COMMIT lands while the forced rollback is out: it is refused,
+        // since the rollback wins, and B waits for the rollback to finish.
+        await expect(a.ExecuteNonQuery('COMMIT', null)).rejects.toThrow(/rolled back/);
+        const bBegin = b.ExecuteNonQuery('BEGIN', null);
+        await settle();
+        expect(gate.holder).toBe('a');
         rollback();
+        await bBegin;
+        expect(gate.holder).toBe('b');
         await settle();
         expect(gate.holder).toBe('b');
     });
