@@ -40,6 +40,13 @@ describe('derived write list', () => {
         ).toEqual([]);
     });
 
+    it('leaves the video title of a game log row to the Hub', () => {
+        // gameLog's updateNowPlayingVideoName writes it while ingesting the
+        // log, by the row id the insert returned: on a mirror a synthetic one.
+        expect(typeof database.updateGamelogVideoPlayName).toBe('function');
+        expect(mirrorSuppressedMethods().has('updateGamelogVideoPlayName')).toBe(true);
+    });
+
     it('does not suppress user-initiated writes', () => {
         const suppressed = mirrorSuppressedMethods();
         // A person clicking these in the UI must still reach the Hub's DB.

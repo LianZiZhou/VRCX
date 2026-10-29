@@ -45,6 +45,10 @@ export const DERIVED_WRITES = Object.freeze(
         'addGamelogJoinLeaveBulk',
         'addGamelogPortalSpawnToDatabase',
         'addGamelogVideoPlayToDatabase',
+        // Fills in the title of a video play logged without one. A mirror's
+        // row id is synthetic (see PERSISTED_ENTRY_WRITES); the Hub fills in
+        // its own row.
+        'updateGamelogVideoPlayName',
         'addGamelogResourceLoadToDatabase',
         'addGamelogEventToDatabase',
         'addGamelogExternalToDatabase',
