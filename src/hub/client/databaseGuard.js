@@ -1,5 +1,7 @@
 /**
- * [hub] Suppresses derived writes when running as a mirror client.
+ * [hub] Suppresses derived writes when running as a mirror client, and on
+ * the Hub passes the rows only it can write on to the mirrors
+ * (`shared/derivedWrites.js#HUB_BROADCAST_WRITES`).
  *
  * Wraps the aggregate `database` object at its single export point. Two details
  * make this work, both of which were verified against the real modules:
@@ -20,10 +22,12 @@
  * allowed depending on their arguments (`shared/derivedWrites.js`).
  */
 
-import { isMirrorMode } from '../shared/mode.js';
+import { isHubMode, isMirrorMode } from '../shared/mode.js';
 import {
+    guardedMethods,
+    HUB_BROADCAST_WRITES,
     isSuppressedOnMirror,
-    mirrorSuppressedMethods,
+    MIRROR_ANSWERED_READS,
     PERSISTED_ENTRIES_WRITES,
     PERSISTED_ENTRY_WRITES
 } from '../shared/derivedWrites.js';
@@ -91,11 +95,118 @@ function suppressedResult(method, args) {
 }
 
 /**
+ * A mirror's answer to `getUserProfile` (see `MIRROR_ANSWERED_READS`): the
+ * profile it already holds, unchanged and fetched just now, so upstream's bio
+ * diff finds nothing and its refresh does not fire. The diff and the refresh
+ * are the Hub's.
+ *
+ * @param {string} userId
+ * @returns {{ userId: string, bio: string, bioLinks: any[], updatedAt: string }}
+ */
+function mirrorUserProfile(userId) {
+    const cached = globalThis.$pinia?.user?.cachedProfiles?.get?.(userId);
+    return {
+        userId,
+        bio: typeof cached?.bio === 'string' ? cached.bio : '',
+        bioLinks: Array.isArray(cached?.bioLinks) ? cached.bioLinks : [],
+        updatedAt: new Date().toJSON()
+    };
+}
+
+/** @type {((method: string, entry: object) => void) | null} */
+let hubWriteObserver = null;
+
+/**
+ * Where the Hub's persisted `HUB_BROADCAST_WRITES` entries go (to the mirrors,
+ * as `feed` events; see `server/runHub.js`).
+ *
+ * @param {((method: string, entry: object) => void) | null} fn
+ */
+export function observeHubWrites(fn) {
+    hubWriteObserver = fn;
+}
+
+/** How long the Hub remembers an entry it wrote, to drop a second copy of it. */
+const RECENT_ENTRY_MS = 10 * 60 * 1000;
+/** @type {Map<string, number>} entry key -> when it was written */
+const recentEntries = new Map();
+
+/**
+ * The same change can be diffed twice at once: upstream's own refresh and a
+ * profile a mirror opened can both be in flight when it lands, and each
+ * compares against the cache before either has updated it.
+ *
+ * @param {string} method
+ * @param {any} entry
+ * @returns {string}
+ */
+function entryKey(method, entry) {
+    return JSON.stringify([
+        method,
+        entry?.userId,
+        entry?.bio,
+        entry?.previousBio,
+        entry?.bioLinks ?? [],
+        entry?.previousBioLinks ?? []
+    ]);
+}
+
+/**
+ * @param {string} key
+ * @param {number} at
+ * @returns {boolean} whether the same entry was written a moment ago
+ */
+function seenRecently(key, at) {
+    for (const [seen, when] of recentEntries) {
+        if (at - when < RECENT_ENTRY_MS) {
+            break;
+        }
+        recentEntries.delete(seen);
+    }
+    if (recentEntries.has(key)) {
+        return true;
+    }
+    recentEntries.set(key, at);
+    return false;
+}
+
+/**
+ * On the Hub: write a broadcast entry once, and hand the persisted one on.
+ *
+ * @param {string} method
+ * @param {Function} write
+ * @param {object} self
+ * @param {any[]} args
+ * @returns {Promise<any>}
+ */
+async function hubBroadcastWrite(method, write, self, args) {
+    const key = entryKey(method, args[0]);
+    if (seenRecently(key, Date.now())) {
+        return undefined;
+    }
+    let persisted;
+    try {
+        persisted = await Reflect.apply(write, self, args);
+    } catch (err) {
+        recentEntries.delete(key);
+        throw err;
+    }
+    if (persisted) {
+        try {
+            hubWriteObserver?.(method, persisted);
+        } catch (err) {
+            console.error('[hub] Failed to pass on a written entry', err);
+        }
+    }
+    return persisted;
+}
+
+/**
  * @param {object} database - the raw aggregate database object
- * @returns {object} the same object in non-mirror modes, a guarded proxy otherwise
+ * @returns {object} the same object in standalone mode, a guarded proxy otherwise
  */
 export function guardDatabase(database) {
-    const candidates = mirrorSuppressedMethods();
+    const candidates = guardedMethods();
 
     return new Proxy(database, {
         get(target, prop, receiver) {
@@ -106,8 +217,21 @@ export function guardDatabase(database) {
             if (!candidates.has(prop) && !TRANSACTION_METHODS.has(prop)) {
                 return value;
             }
+            if (isHubMode()) {
+                if (!HUB_BROADCAST_WRITES.has(prop)) {
+                    return value;
+                }
+                return function broadcastWrite(...args) {
+                    return hubBroadcastWrite(prop, value, this, args);
+                };
+            }
             if (!isMirrorMode()) {
                 return value;
+            }
+            if (MIRROR_ANSWERED_READS.has(prop)) {
+                return function answeredRead(userId) {
+                    return Promise.resolve(mirrorUserProfile(userId));
+                };
             }
             return function guardedWrite(...args) {
                 if (!TRANSACTION_METHODS.has(prop) && !isSuppressedOnMirror(prop, args)) {

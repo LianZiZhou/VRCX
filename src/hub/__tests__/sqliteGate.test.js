@@ -185,3 +185,68 @@ describe('sqlite gate', () => {
         expect(gate.holder).toBeNull();
     });
 });
+
+describe('a lease whose owner went away', () => {
+    it('is rolled back at once when the owner leaves', async () => {
+        const native = createFakeNative();
+        const lines = [];
+        const gate = createSqliteGate(native, { log: (line) => lines.push(line) });
+        const client = gate.forOwner('client-a');
+        const hub = gate.forOwner('hub');
+
+        await client.ExecuteNonQuery('BEGIN', null);
+        const waiting = hub.ExecuteNonQuery('INSERT INTO hub_rows VALUES (1)', null);
+        await settle();
+        expect(native.statements).toEqual(['BEGIN']);
+
+        await gate.abandon('client-a');
+        await waiting;
+        expect(native.statements).toEqual(['BEGIN', 'ROLLBACK', 'INSERT INTO hub_rows VALUES (1)']);
+        expect(gate.holder).toBeNull();
+        expect(lines.at(-1)).toMatch(/client-a whose link closed/);
+    });
+
+    it('leaves another owner alone', async () => {
+        const native = createFakeNative();
+        const gate = createSqliteGate(native);
+        await gate.forOwner('client-a').ExecuteNonQuery('BEGIN', null);
+        await gate.abandon('client-b');
+        expect(gate.holder).toBe('client-a');
+        expect(native.statements).toEqual(['BEGIN']);
+    });
+
+    it('never drops a lease the next owner took while a forced rollback was running', async () => {
+        let rollback;
+        const native = createFakeNative();
+        native.ExecuteNonQuery = async (sql) => {
+            native.statements.push(sql);
+            if (sql === 'ROLLBACK') {
+                await new Promise((resolve) => {
+                    rollback = resolve;
+                });
+            }
+            return 1;
+        };
+        const timers = [];
+        const gate = createSqliteGate(native, {
+            setTimer: (fn) => {
+                timers.push(fn);
+                return timers.length;
+            },
+            clearTimer: () => {}
+        });
+        const a = gate.forOwner('a');
+        const b = gate.forOwner('b');
+
+        await a.ExecuteNonQuery('BEGIN', null);
+        timers[0]();
+        await settle();
+        // A's own COMMIT lands while the forced rollback is out; B takes the lease.
+        await a.ExecuteNonQuery('COMMIT', null);
+        await b.ExecuteNonQuery('BEGIN', null);
+        expect(gate.holder).toBe('b');
+        rollback();
+        await settle();
+        expect(gate.holder).toBe('b');
+    });
+});

@@ -17,8 +17,11 @@
  *      aggregate rather than one client's report; `gamelog-backlog` and
  *      `hub-state` events; `welcome` carries the Hub's game state, pipeline
  *      health and API endpoint.
+ *   3  `feed` events; the bio diff is the Hub's, and a mirror no longer runs
+ *      its own (`shared/derivedWrites.js#MIRROR_ANSWERED_READS`). Numbered,
+ *      acknowledged uplinks (`uplink-ack`); clients ping the Hub.
  */
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 /**
  * The shortest `clientId` a `hello` may carry. It is a random hex string
@@ -46,8 +49,17 @@ export const FrameType = {
     ERROR: 'error',
     /** hub -> clients: broadcast (pipeline, gamelog, ipc, game-state, session) */
     EVENT: 'event',
-    /** client -> hub: locally-sourced data (gamelog lines, photon, game state) */
+    /**
+     * client -> hub: locally-sourced data (gamelog lines, photon, game state),
+     * numbered `u` per client process
+     */
     UPLINK: 'uplink',
+    /**
+     * hub -> client: every `uplink` up to `u` has been taken. The client keeps
+     * what is not acknowledged and sends it again after a reconnect; the Hub
+     * drops a number it has already taken.
+     */
+    UPLINK_ACK: 'uplink-ack',
     /** client -> hub: a maintenance operation (see `AdminOp`); answered with result/error */
     ADMIN: 'admin',
     PING: 'ping',
@@ -80,7 +92,13 @@ export const EventType = {
      * name, gameState }] }`. Sent on every change of the pipeline socket or
      * the client set.
      */
-    HUB_STATE: 'hub-state'
+    HUB_STATE: 'hub-state',
+    /**
+     * A feed entry the Hub wrote that a mirror cannot derive from the
+     * pipeline (a bio change, from a profile response), as the insert
+     * returned it. See `shared/derivedWrites.js#HUB_BROADCAST_WRITES`.
+     */
+    FEED: 'feed'
 };
 
 /**

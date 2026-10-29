@@ -44,6 +44,7 @@ import { injectPipelineMessage } from '../shared/pipelineRelay.js';
 import { suppressionStats } from './databaseGuard.js';
 import { notifyUplinkReady, replayFromHub, setUplinkSender, uplinkQueueDepth, uplinkStats } from './uplink.js';
 import { recordSocketMessage, SocketChannel } from './socketInspector.js';
+import { createOrderedQueue, replayGameLogBacklog } from '../shared/gameLogReplay.js';
 import { createSessionGuard } from './sessionGuard.js';
 import { watchState } from '../../services/watchState.js';
 
@@ -119,8 +120,17 @@ let storesPollTimer = null;
 /** @type {{ connected: boolean, messageCount: number, bytesReceived: number } | null} */
 let wsState = null;
 
-/** @type {((entries: object[]) => void) | null} */
+/** @type {((entries: object[]) => Promise<void>) | null} */
 let replayBacklog = null;
+
+/**
+ * Echoes of game log lines, backlogs and Photon events are replayed one batch
+ * after another, in the order the Hub sent them, as on the Hub itself
+ * (`shared/gameLogReplay.js`).
+ */
+const inEchoOrder = createOrderedQueue((event, err) =>
+    console.error(`[hub] Failed to replay a ${event} event from the Hub:`, err)
+);
 
 /**
  * @param {object} storage - the local VRCXStorage binding
@@ -207,15 +217,10 @@ async function loadUpstreamHooks() {
         import('../../coordinators/gameLogCoordinator.js')
     ]);
     wsState = websocket.wsState;
-    replayBacklog = (entries) => {
-        let location = '';
-        for (const gameLog of entries) {
-            if (gameLog?.type === 'location') {
-                location = gameLog.location;
-            }
-            coordinator.addGameLogEntry(gameLog, location);
-        }
-    };
+    replayBacklog = (entries) =>
+        replayGameLogBacklog(entries, (gameLog, location) =>
+            replayFromHub(() => coordinator.addGameLogEntry(gameLog, location))
+        );
     if (wsState) {
         wsState.connected = hubClientState.pipelineConnected;
     }
@@ -313,7 +318,10 @@ async function installSessionGuard(transport) {
 /** @returns {boolean} whether the store graph exists and the echo entry points with it */
 function storesReady() {
     const stores = globalThis.$pinia;
-    return Boolean(stores?.gameLog && stores?.vrcx && stores?.game) && replayBacklog !== null;
+    return (
+        Boolean(stores?.gameLog && stores?.vrcx && stores?.game && stores?.feed && stores?.notification) &&
+        replayBacklog !== null
+    );
 }
 
 /**
@@ -535,19 +543,21 @@ function replayEcho(event, data) {
     try {
         switch (event) {
             case EventType.GAMELOG:
-                replayFromHub(() => {
-                    for (const line of data ?? []) {
-                        stores.gameLog.addGameLogEvent(line);
-                    }
-                });
+                inEchoOrder(event, () =>
+                    replayFromHub(() => Promise.all((data ?? []).map((line) => stores.gameLog.addGameLogEvent(line))))
+                );
                 break;
 
             case EventType.GAMELOG_BACKLOG:
-                replayFromHub(() => replayBacklog?.(Array.isArray(data) ? data : []));
+                inEchoOrder(event, () => replayBacklog?.(Array.isArray(data) ? data : []));
                 break;
 
             case EventType.IPC:
-                replayFromHub(() => stores.vrcx.ipcEvent(data));
+                inEchoOrder(event, () => replayFromHub(() => stores.vrcx.ipcEvent(data)));
+                break;
+
+            case EventType.FEED:
+                showHubFeedEntry(stores, data);
                 break;
 
             default:
@@ -556,6 +566,25 @@ function replayEcho(event, data) {
     } catch (err) {
         console.error(`[hub] Failed to replay a ${event} event from the Hub:`, err);
     }
+}
+
+/**
+ * A feed entry the Hub wrote, shown the way the code that wrote it would have
+ * on a desktop (`userCoordinator.js#updateUserProfile`): a notification, the
+ * VR overlay's feed, and the feed table.
+ *
+ * @param {object} stores
+ * @param {any} entry
+ */
+function showHubFeedEntry(stores, entry) {
+    if (!entry || typeof entry !== 'object' || !watchState.isLoggedIn) {
+        return;
+    }
+    stores.notification.queueFeedNoty(entry);
+    Promise.resolve(stores.sharedFeed?.addEntry?.(entry)).catch((err) =>
+        console.error('[hub] Could not add a Hub feed entry to the shared feed:', err)
+    );
+    stores.feed.addFeedEntry(entry);
 }
 
 /**
@@ -595,6 +624,7 @@ function handleHubEvent(event, data) {
         case EventType.GAMELOG:
         case EventType.GAMELOG_BACKLOG:
         case EventType.IPC:
+        case EventType.FEED:
             if (bootBuffer.length || !storesReady()) {
                 bufferUntilStoresReady(event, data);
             } else {

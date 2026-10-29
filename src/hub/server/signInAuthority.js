@@ -151,6 +151,7 @@ export function createSignInGate(options = {}) {
     const { now = Date.now } = options;
     let secondFactorSince = null;
     let answeredSinceSignIn = false;
+    let signedOutByPerson = false;
     const answeredListeners = new Set();
 
     return {
@@ -162,6 +163,7 @@ export function createSignInGate(options = {}) {
             if (kind === 'sign-in' && outcome.status === 200) {
                 secondFactorSince = outcome.secondFactor.length > 0 ? now() : null;
                 answeredSinceSignIn = false;
+                signedOutByPerson = false;
             } else if (kind === 'two-factor verification' && outcome.status === 200 && !outcome.unverified) {
                 secondFactorSince = null;
                 answeredSinceSignIn = true;
@@ -178,10 +180,19 @@ export function createSignInGate(options = {}) {
         secondFactorAnswered() {
             return answeredSinceSignIn;
         },
-        /** The Hub is signed in; whatever was pending is settled. */
+        /** The Hub is signed in, or its session checked out; whatever was pending is settled. */
         settled() {
             secondFactorSince = null;
             answeredSinceSignIn = false;
+            signedOutByPerson = false;
+        },
+        /** Someone signed the Hub out from a client; it stays out until someone signs in. */
+        noteSignOutByPerson() {
+            signedOutByPerson = true;
+        },
+        /** @returns {boolean} whether the Hub was signed out on purpose and nobody has signed in since */
+        signedOutByPerson() {
+            return signedOutByPerson;
         },
         /** @param {() => void} listener */
         onAnswered(listener) {
@@ -301,6 +312,32 @@ export function guardCookieJar(WebApi, options) {
 }
 
 /**
+ * Answer every dialog upstream opens at once, as if dismissed: a Hub has no
+ * window, and an awaited dialog would otherwise wait forever. Upstream awaits
+ * the primary password prompt before a sign-in, and one that never settled
+ * held the session lock for good.
+ *
+ * @param {object | undefined} modal - the modal store; its openers are replaced
+ * @param {(message: string) => void} log
+ */
+export function answerDialogsHeadlessly(modal, log) {
+    if (!modal) {
+        return;
+    }
+    const dismissed = (kind) => (options) => {
+        log(`Dismissed a ${kind} nobody can answer on a Hub: ${options?.title ?? '(untitled)'}`);
+        return Promise.resolve(
+            kind === 'alert' ? { ok: true, reason: 'ok' } : { ok: false, reason: 'cancel', value: '' }
+        );
+    };
+    for (const kind of ['confirm', 'alert', 'prompt']) {
+        if (typeof modal[kind] === 'function') {
+            modal[kind] = dismissed(kind);
+        }
+    }
+}
+
+/**
  * Replace the auth store's session entry points on the Hub. Upstream reaches
  * these through the store object -- `services/request.js` calls
  * `authStore.handleAutoLogin()`, `friendSyncCoordinator.js` and
@@ -327,7 +364,9 @@ export function guardCookieJar(WebApi, options) {
  * @param {() => boolean} [options.primaryPasswordEnabled] - upstream never signs in by itself then
  * @param {() => Promise<void>} [options.dropSession] - empty the jar but for the device cookie (the guarded ClearCookies)
  * @param {() => void} [options.onSignOutDeclined] - an automatic sign-out was skipped; e.g. load the friends again
+ * @param {() => boolean} [options.isSignedIn] - whether the Hub counts as signed in (`watchState.isLoggedIn`)
  * @param {() => number} [options.now]
+ * @returns {{ signOutByPerson: () => Promise<void> }}
  */
 export function governSignIn(auth, options) {
     const {
@@ -339,6 +378,7 @@ export function governSignIn(auth, options) {
         primaryPasswordEnabled = () => false,
         dropSession = async () => {},
         onSignOutDeclined = () => {},
+        isSignedIn = () => true,
         now = Date.now
     } = options;
     /** @type {number[]} when the Hub signed in with the password */
@@ -390,21 +430,34 @@ export function governSignIn(auth, options) {
     let signOutInFlight = null;
     let verifiedAt = -Infinity;
 
-    /** @returns {Promise<boolean>} */
-    async function answers() {
+    /**
+     * Whether the jar's session still works: `'yes'`, `'no'`, or `'unknown'`
+     * when VRChat or the network did not give a straight answer (no
+     * connection, a 5xx, a 429). Only a `'no'` ends a session. A blip used to
+     * count as "gone", and an outage then signed out a session that was fine
+     * and spent the password sign-ins on it.
+     *
+     * @returns {Promise<'yes' | 'no' | 'unknown'>}
+     */
+    async function sessionState() {
         if (now() - verifiedAt < SESSION_CHECK_TTL_MS) {
-            return true;
+            return 'yes';
         }
-        let ok = false;
+        let state = 'unknown';
         try {
-            ok = await sessionAnswers();
+            const answer = await sessionAnswers();
+            state = answer === true ? 'yes' : answer === false ? 'no' : (answer ?? 'unknown');
         } catch {
-            // Could not tell; treat it as gone, which is what upstream assumes.
+            // Could not tell.
         }
-        if (ok) {
+        if (state === 'yes') {
             verifiedAt = now();
+            // A session that works has nothing pending: a second factor a
+            // client answered without the Hub ever being signed out included,
+            // which otherwise kept the Hub from ever using its password again.
+            gate.settled?.();
         }
-        return ok;
+        return state;
     }
 
     /**
@@ -418,32 +471,54 @@ export function governSignIn(auth, options) {
         return rest;
     };
 
-    /** Under the lock. */
+    /**
+     * Under the lock, with the session known to be gone.
+     *
+     * @returns {Promise<boolean>} whether a sign-in was attempted
+     */
     async function signBackIn() {
         const userId = auth.loginForm?.lastUserLoggedIn;
         if (!userId) {
-            // Signed out: the session keeper takes it from here.
-            return;
+            // Signed out already (upstream's sign-out empties it): the
+            // session keeper takes it from here.
+            return true;
         }
         if (primaryPasswordEnabled()) {
             log('Not signing in again: the primary password is on, which upstream never signs in past');
-            return;
+            return false;
         }
         const user = await auth.getSavedCredentials(userId);
         if (!user) {
             log(`Not signing in again: no saved login for ${userId}`);
-            return;
+            return false;
         }
         log('The session is gone; signing in again from the saved login');
         auth.setAttemptingAutoLogin?.(true);
         try {
-            await passwordSignIn(user, { shouldTrackLoginNetworkIssueHint: false });
+            return await passwordSignIn(user, { shouldTrackLoginNetworkIssueHint: false });
         } catch (err) {
             const reason = String(err?.message ?? err).split(/\r?\n/)[0];
             log(`Signing in again failed: ${reason}`);
+            return true;
         } finally {
             auth.setAttemptingAutoLogin?.(false);
         }
+    }
+
+    /**
+     * Under the lock. The session is gone and the Hub may not sign in again
+     * right now: sign out for real, rather than stay "signed in" on a dead
+     * jar. That state looked healthy to everything else -- the session
+     * keeper only starts on a sign-out, and a client's password sign-in was
+     * answered with the dead session because the Hub was "signed in".
+     */
+    async function signOutDeadSession() {
+        if (!isSignedIn()) {
+            return;
+        }
+        log('Signing out: the session is gone and the Hub cannot sign in again by itself now');
+        await handleLogoutEvent();
+        await settled();
     }
 
     auth.handleAutoLogin = () => {
@@ -456,14 +531,21 @@ export function governSignIn(auth, options) {
                     log('Not signing in again: VRChat is waiting for a second factor, which a client has to enter');
                     return;
                 }
-                if (await answers()) {
+                const state = await sessionState();
+                if (state === 'yes') {
                     log(
                         'A 401 from a request sent with an older session; the session still works, not signing in again'
                     );
                     return;
                 }
+                if (state === 'unknown') {
+                    log('A 401, but VRChat did not say whether the session still works; leaving it alone for now');
+                    return;
+                }
                 verifiedAt = -Infinity;
-                await signBackIn();
+                if (!(await signBackIn())) {
+                    await signOutDeadSession();
+                }
             })
             .finally(() => {
                 autoLoginInFlight = null;
@@ -481,8 +563,13 @@ export function governSignIn(auth, options) {
         }
         signOutInFlight = lock
             .run(async () => {
-                if (await answers()) {
-                    log('Not signing out: the session still works');
+                const state = await sessionState();
+                if (state !== 'no') {
+                    log(
+                        state === 'yes'
+                            ? 'Not signing out: the session still works'
+                            : 'Not signing out: VRChat did not say whether the session still works'
+                    );
                     onSignOutDeclined();
                     return;
                 }
@@ -503,10 +590,34 @@ export function governSignIn(auth, options) {
             if (gate.secondFactorPending()) {
                 throw new Error('VRChat is waiting for a second factor; a client has to enter it');
             }
+            // Upstream asks for the primary password before it signs in, and
+            // nobody can answer that on a Hub: the prompt never settled, and
+            // the lock it was waiting under was never released.
+            if (primaryPasswordEnabled()) {
+                throw new Error('The primary password is on, which upstream never signs in past');
+            }
             if (!(await passwordSignIn(user, reloginOptions))) {
                 throw new Error('Held back: too many password sign-ins by the Hub recently');
             }
         });
+
+    return {
+        /**
+         * Someone asked to sign out, from a client. Upstream's whole sign-out,
+         * not just an empty jar: the jar alone left the Hub "signed in", and
+         * its next request's 401 signed it straight back in with the saved
+         * password. The session keeper then waits for someone to sign in.
+         *
+         * @returns {Promise<void>}
+         */
+        signOutByPerson: () =>
+            lock.run(async () => {
+                gate.noteSignOutByPerson?.();
+                verifiedAt = -Infinity;
+                await handleLogoutEvent();
+                await settled();
+            })
+    };
 }
 
 /**
@@ -550,6 +661,8 @@ export function clientRequestOptions(method, args) {
  * @param {() => void} [options.onUnauthorized] - a client's request came back "Missing Credentials"; the Hub
  *   should check its session. Mirrors never repair it themselves, so without this a session that died while
  *   only mirrors were busy stayed dead until the Hub's own next request, minutes later.
+ * @param {() => Promise<void>} [options.signOut] - a person signed out from a client: sign the Hub out
+ *   (`governSignIn(...).signOutByPerson`); without it only the jar is emptied
  * @returns {(className: string, method: string, args: any[], client: any, next: () => Promise<any>) => Promise<any>}
  */
 export function createClientSessionPolicy({
@@ -557,7 +670,8 @@ export function createClientSessionPolicy({
     hubSignedIn,
     log,
     dropSession = async () => {},
-    onUnauthorized = () => {}
+    onUnauthorized = () => {},
+    signOut = null
 }) {
     /** @param {any} result */
     const watch = (result) => {
@@ -581,7 +695,11 @@ export function createClientSessionPolicy({
             case 'ClearCookies':
                 if (args?.[0]?.userInitiated === true) {
                     log(`${who} signed the Hub out of VRChat`);
-                    return next([]);
+                    if (signOut) {
+                        await signOut();
+                        return undefined;
+                    }
+                    return lock.run(() => next([]));
                 }
                 log(`Ignored an automatic sign-out from ${who}: the Hub looks after its own session`);
                 return undefined;

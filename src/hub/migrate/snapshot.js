@@ -142,10 +142,54 @@ export function userIdFromPrefix(prefix) {
  */
 
 /**
- * What a database holds, read without modifying it.
+ * What a database holds, from whatever can run a query on it.
  *
  * Every query tolerates a missing table: a database from a very old VRCX, or
  * one that was created but never signed into, simply has fewer of them.
+ * Columns are read by position, so `rows` may answer with arrays (the .NET
+ * binding) or objects (`node:sqlite`).
+ *
+ * @param {(sql: string) => any[] | Promise<any[]>} query - rows, or a throw for a missing table
+ * @param {number} bytes - the size of the main file
+ * @returns {Promise<DatabaseSummary>}
+ */
+export async function summarizeDatabase(query, bytes) {
+    /** @param {string} sql @returns {Promise<any[][]>} */
+    const rows = async (sql) => {
+        try {
+            return (await query(sql)).map((row) => (Array.isArray(row) ? row : Object.values(row)));
+        } catch {
+            return [];
+        }
+    };
+
+    const configs = new Map((await rows('SELECT key, value FROM configs')).map(([key, value]) => [key, value]));
+    const version = configs.get(SCHEMA_VERSION_KEY);
+    const users = (
+        await rows("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%\\_feed\\_gps' ESCAPE '\\'")
+    )
+        .map(([name]) => userIdFromPrefix(String(name).slice(0, -'_feed_gps'.length)))
+        .sort();
+    const cookies = await rows("SELECT length(value) AS bytes FROM cookies WHERE key = 'default'");
+    const journal = await rows('PRAGMA journal_mode');
+
+    return {
+        bytes,
+        schemaVersion: version === undefined ? null : Number(version),
+        users,
+        lastUser: configs.get(LAST_USER_KEY) ?? null,
+        hasCookies: cookies.length > 0 && Number(cookies[0][0]) > 0,
+        journalMode: journal.length > 0 ? String(journal[0][0]) : 'unknown'
+    };
+}
+
+/**
+ * What a database file holds, read without modifying it.
+ *
+ * Never for the database the Hub itself has open: that is one process with
+ * two copies of SQLite (Node's and the .NET side's), which do not see each
+ * other's locks, and SQLite documents that as a way to corrupt a database.
+ * The Hub reads its own through its own connection (`server/runHub.js`).
  *
  * @param {string} path
  * @returns {Promise<DatabaseSummary>}
@@ -154,40 +198,15 @@ export async function inspectDatabase(path) {
     const sqlite = await loadSqlite();
     const db = openForReading(sqlite, path);
     try {
-        /** @param {string} sql @returns {any[]} */
-        const rows = (sql) => {
-            try {
-                return db.prepare(sql).all();
-            } catch {
-                return [];
-            }
-        };
-
-        const configs = new Map(rows('SELECT key, value FROM configs').map((row) => [row.key, row.value]));
-        const version = configs.get(SCHEMA_VERSION_KEY);
-        const users = rows(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%\\_feed\\_gps' ESCAPE '\\'"
-        )
-            .map((row) => userIdFromPrefix(String(row.name).slice(0, -'_feed_gps'.length)))
-            .sort();
-        const cookies = rows("SELECT length(value) AS bytes FROM cookies WHERE key = 'default'");
-        const journal = rows('PRAGMA journal_mode');
-
-        return {
-            bytes: statSync(path).size,
-            schemaVersion: version === undefined ? null : Number(version),
-            users,
-            lastUser: configs.get(LAST_USER_KEY) ?? null,
-            hasCookies: cookies.length > 0 && Number(cookies[0].bytes) > 0,
-            journalMode: journal.length > 0 ? String(journal[0].journal_mode) : 'unknown'
-        };
+        return await summarizeDatabase((sql) => db.prepare(sql).all(), statSync(path).size);
     } finally {
         db.close();
     }
 }
 
 /**
- * Copy a database consistently, whether or not something else has it open.
+ * Copy a database consistently, whether or not another process has it open.
+ * Not one the calling process itself has open; see `inspectDatabase`.
  *
  * The result is a single self-contained file: SQLite's backup API folds the
  * source's write-ahead log in as it goes, so the copy never needs a `-wal`.
@@ -208,9 +227,11 @@ export async function snapshotDatabase(sourcePath, destPath, options = {}) {
     let total = 0;
     try {
         await sqlite.backup(source, destPath, {
-            // Pages per step. Small enough that a busy writer is never held
-            // off for long; the backup simply restarts a step it lost to one.
-            rate: 256,
+            // Everything in one step. A backup in several steps starts over
+            // whenever another connection writes in between, so a busy
+            // database never finished; one step is one read transaction,
+            // which under WAL does not hold a writer up.
+            rate: -1,
             // Called between steps only, so a database that fits in one step
             // reports nothing here; the completion call below covers it.
             progress: ({ totalPages, remainingPages }) => {

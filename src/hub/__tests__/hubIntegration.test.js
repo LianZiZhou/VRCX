@@ -17,7 +17,7 @@ import { tmpdir } from 'node:os';
 
 import { createHubConnection } from '../client/connection.js';
 import { emitPipelineMessage } from '../shared/pipelineRelay.js';
-import { EventType } from '../shared/protocol.js';
+import { EventType, PROTOCOL_VERSION } from '../shared/protocol.js';
 import { getHubMode, HubMode, setHubMode } from '../shared/mode.js';
 import { runHub } from '../server/runHub.js';
 
@@ -144,21 +144,26 @@ describe('hub end to end', () => {
         expect(client.info.gameState).toEqual({ isGameRunning: false, isSteamVRRunning: false });
         expect(client.info.pipelineConnected).toBe(false);
         expect(client.info.endpointDomain).toMatch(/^https:\/\//);
-        expect(client.info.protocol).toBe(2);
+        expect(client.info.protocol).toBe(PROTOCOL_VERSION);
     });
 
     it('derives its game state from every client, and keeps it through a grace period', async () => {
+        // Every connection in this process shares one clientId, so the other
+        // links are closed first: the Hub keeps a client attached while any
+        // link of it is up. A second machine is simulated by reporting under
+        // another id.
+        for (const client of clients.splice(0)) {
+            client.close();
+        }
+        await vi.waitFor(() => expect(hub.server.clientCount).toBe(0));
         const received = [];
-        await connectClient({
+        const desk = await connectClient({
             onEvent: (event, data) => {
                 if (event === EventType.GAME_STATE) {
                     received.push(data);
                 }
             }
         });
-        // Every connection in this process shares one clientId, so the
-        // second machine is simulated by reporting under another id.
-        const desk = await connectClient();
         desk.uplink('game-state', { isGameRunning: true, isSteamVRRunning: false });
 
         await vi.waitFor(() => expect(received).toHaveLength(1));
@@ -174,14 +179,13 @@ describe('hub end to end', () => {
 
         // Nor does the gaming machine's link dropping, until the grace period runs out.
         desk.close();
-        await new Promise((resolve) => setTimeout(resolve, 100));
+        await vi.waitFor(() =>
+            expect(hub.registry.snapshot().find((entry) => entry.clientId === desk.clientId)?.attached).toBe(false)
+        );
         expect(hub.stores.game.isGameRunning).toBe(true);
-        expect(hub.registry.snapshot().find((entry) => entry.clientId === desk.clientId)?.attached).toBe(false);
 
         // Reporting stopped ends it at once.
         hub.registry.report(desk.clientId, { isGameRunning: false, isSteamVRRunning: false });
-        await vi.waitFor(() => expect(received).toHaveLength(2));
-        expect(received[1]).toEqual({ isGameRunning: false, isSteamVRRunning: false });
         await vi.waitFor(() => expect(hub.stores.game.isGameRunning).toBe(false));
     });
 

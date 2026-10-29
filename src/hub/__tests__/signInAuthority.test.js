@@ -5,6 +5,7 @@
  */
 
 import {
+    answerDialogsHeadlessly,
     clientRequestOptions,
     createClientSessionPolicy,
     createSessionLock,
@@ -224,14 +225,17 @@ describe('session governor', () => {
         const checks = [];
         const lines = [];
         const declined = [];
+        let signedIn = true;
         const lock = createSessionLock();
         const auth = {
             loginForm: { lastUserLoggedIn: 'usr_x' },
-            getSavedCredentials: async (userId) => ({ user: { id: userId }, loginParams: {}, cookies: 'saved' }),
+            getSavedCredentials: async (userId) =>
+                options.savedLogin === false ? null : { user: { id: userId }, loginParams: {}, cookies: 'saved' },
             setAttemptingAutoLogin: () => {},
             handleAutoLogin: async () => calls.push('upstream auto-login'),
             handleLogoutEvent: async () => {
                 calls.push('signed out');
+                signedIn = false;
             },
             relogin: async (user) => {
                 calls.push(['relogin', user]);
@@ -241,7 +245,7 @@ describe('session governor', () => {
             }
         };
         const gate = createSignInGate({ now: () => time });
-        governSignIn(auth, {
+        const authority = governSignIn(auth, {
             gate,
             lock,
             jar: options.jar,
@@ -249,12 +253,25 @@ describe('session governor', () => {
             log: (line) => lines.push(line),
             now: () => time,
             onSignOutDeclined: () => declined.push('retry friends'),
+            isSignedIn: () => signedIn,
+            primaryPasswordEnabled: () => options.primaryPassword === true,
             sessionAnswers: async () => {
                 checks.push(time);
                 return options.alive ? options.alive() : false;
             }
         });
-        return { auth, gate, lock, calls, checks, lines, declined, advance: (ms) => (time += ms) };
+        return {
+            auth,
+            gate,
+            lock,
+            calls,
+            checks,
+            lines,
+            declined,
+            authority,
+            advance: (ms) => (time += ms),
+            isSignedIn: () => signedIn
+        };
     }
 
     it('answers a burst of 401s with one check and one sign-in from the saved login', async () => {
@@ -357,6 +374,8 @@ describe('session governor', () => {
         // One per minute at most, so only the first got through in 20 s.
         expect(calls.filter((call) => Array.isArray(call))).toHaveLength(1);
         expect(lines).toContain('Not signing in again yet: the last password sign-in was less than a minute ago');
+        // And held back, it signs out rather than stay "signed in" on a dead session.
+        expect(calls).toContain('signed out');
 
         for (let i = 0; i < 10; i++) {
             advance(MIN_SIGN_IN_GAP_MS);
@@ -371,6 +390,45 @@ describe('session governor', () => {
         advance(60 * 60 * 1000);
         await auth.handleAutoLogin();
         expect(calls.filter((call) => Array.isArray(call))).toHaveLength(MAX_SIGN_INS_PER_HOUR + 1);
+    });
+
+    it('never starts the re-login upstream would ask a primary password for', async () => {
+        const { auth, calls } = setup({ primaryPassword: true });
+        await expect(auth.relogin({ user: { id: 'usr_x' } })).rejects.toThrow(/primary password/);
+        expect(calls).toEqual([]);
+    });
+
+    it('leaves the session alone when VRChat does not say whether it works', async () => {
+        const { auth, calls, declined, lines } = setup({ alive: () => 'unknown' });
+        await auth.handleAutoLogin();
+        await auth.handleLogoutEvent();
+        expect(calls).toEqual([]);
+        expect(declined).toEqual(['retry friends']);
+        expect(lines).toContain('Not signing out: VRChat did not say whether the session still works');
+    });
+
+    it('signs out a dead session it may not sign back in to', async () => {
+        const { auth, calls, isSignedIn } = setup({ savedLogin: false });
+        await auth.handleAutoLogin();
+        expect(calls).toEqual(['signed out']);
+        expect(isSignedIn()).toBe(false);
+    });
+
+    it('lets a working session settle a second factor a client answered', async () => {
+        const { auth, gate } = setup({ alive: () => true });
+        gate.note('two-factor verification', { status: 200, unverified: false, secondFactor: [] });
+        expect(gate.secondFactorAnswered()).toBe(true);
+        await auth.handleAutoLogin();
+        expect(gate.secondFactorAnswered()).toBe(false);
+    });
+
+    it('signs the Hub out when a person asks to, and remembers it until someone signs in', async () => {
+        const { gate, calls, authority } = setup({ alive: () => true });
+        await authority.signOutByPerson();
+        expect(calls).toEqual(['signed out']);
+        expect(gate.signedOutByPerson()).toBe(true);
+        gate.note('sign-in', outcome(200));
+        expect(gate.signedOutByPerson()).toBe(false);
     });
 });
 
@@ -411,6 +469,26 @@ describe('what a client may do to the session', () => {
         await call('WebApi', 'ClearCookies', [{ userInitiated: true }]);
         expect(sent).toEqual([['ClearCookies', []]]);
         expect(lines.at(-1)).toBe('vrcx-windows signed the Hub out of VRChat');
+    });
+
+    it('signs the whole Hub out when a person signs out from a client', async () => {
+        const signedOut = [];
+        const sent = [];
+        const policy = createClientSessionPolicy({
+            lock: createSessionLock(),
+            hubSignedIn: () => true,
+            log: () => {},
+            signOut: async () => signedOut.push('signed the Hub out')
+        });
+        await policy(
+            'WebApi',
+            'ClearCookies',
+            [{ userInitiated: true }],
+            { clientName: 'vrcx-windows' },
+            async (args) => sent.push(args)
+        );
+        expect(signedOut).toEqual(['signed the Hub out']);
+        expect(sent).toEqual([]);
     });
 
     it("answers a client's sign-in with the Hub's session while the Hub is signed in", async () => {
@@ -467,5 +545,21 @@ describe('what a client may do to the session', () => {
         await call('WebApi', 'ExecuteJson', [JSON.stringify({ url: 'https://api.vrchat.cloud/api/1/users/usr_1' })]);
         expect(sent).toHaveLength(2);
         expect(clientRequestOptions('ExecuteJson', ['not json'])).toBeNull();
+    });
+});
+
+describe('dialogs on a Hub', () => {
+    it('are answered at once, as dismissed', async () => {
+        const lines = [];
+        const modal = {
+            prompt: () => new Promise(() => {}),
+            confirm: () => new Promise(() => {}),
+            alert: () => new Promise(() => {})
+        };
+        answerDialogsHeadlessly(modal, (line) => lines.push(line));
+        await expect(modal.prompt({ title: 'Primary password' })).resolves.toMatchObject({ ok: false });
+        await expect(modal.confirm({})).resolves.toMatchObject({ ok: false });
+        await expect(modal.alert({})).resolves.toMatchObject({ ok: true });
+        expect(lines[0]).toBe('Dismissed a prompt nobody can answer on a Hub: Primary password');
     });
 });

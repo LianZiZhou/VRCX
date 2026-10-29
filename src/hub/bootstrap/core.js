@@ -155,7 +155,8 @@ function sleep(ms, signal) {
  * @property {(controls: { wake: () => void }) => void} [onRetryControls] - receives a `wake()`
  *   that cuts the current back-off short, for when a client has just signed in
  * @property {{ intervalMs?: number, graceMs?: number, reconnect?: () => void }} [watchdog]
- * @property {{ secondFactorPending: () => boolean, secondFactorAnswered: () => boolean, settled: () => void }} [signInGate]
+ * @property {{ secondFactorPending: () => boolean, secondFactorAnswered: () => boolean, settled: () => void,
+ *              signedOutByPerson?: () => boolean }} [signInGate]
  *   - where the sign-in stands (`server/signInAuthority.js`); without it every retry may use the password
  * @property {() => Promise<unknown>} [fetchCurrentUser] - `auth/user` with the current jar (a test seam)
  */
@@ -380,6 +381,12 @@ function createSessionKeeper(stores, options) {
 
     /** @returns {Promise<boolean>} */
     const attemptSignIn = async () => {
+        if (signInGate?.signedOutByPerson?.()) {
+            // Signed out on purpose: someone signs in from a client, which
+            // wakes this loop, and nothing signs in before that.
+            log('Signed out from a client; waiting for someone to sign in from a client');
+            return false;
+        }
         if (signInGate?.secondFactorPending() || signInGate?.secondFactorAnswered()) {
             return sessionAttempt();
         }
@@ -456,6 +463,12 @@ function createSessionKeeper(stores, options) {
                 return;
             }
             if (signal?.aborted || running) {
+                return;
+            }
+            if (signInGate?.signedOutByPerson?.()) {
+                // No resume marker either: a restart must not sign back in.
+                log('Signed out of VRChat from a client');
+                void retryUntilSignedIn();
                 return;
             }
             log('Signed out of VRChat; signing back in from the saved credentials');

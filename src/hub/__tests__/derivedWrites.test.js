@@ -13,6 +13,7 @@ import {
     ALLOWED_ON_MIRROR,
     CONDITIONAL_WRITES,
     DERIVED_WRITES,
+    guardedMethods,
     isSuppressedOnMirror,
     mirrorSuppressedMethods,
     PERSISTED_ENTRIES_WRITES,
@@ -21,7 +22,7 @@ import {
 } from '../shared/derivedWrites.js';
 import { getHubMode, HubMode, setHubMode } from '../shared/mode.js';
 import { database } from '../../services/database';
-import { guardDatabase, suppressionStats } from '../client/databaseGuard.js';
+import { guardDatabase, observeHubWrites, suppressionStats } from '../client/databaseGuard.js';
 
 describe('derived write list', () => {
     afterEach(() => {
@@ -29,7 +30,7 @@ describe('derived write list', () => {
     });
 
     it('names only methods that actually exist on the database object', () => {
-        const missing = [...mirrorSuppressedMethods(), ...ALLOWED_ON_MIRROR].filter(
+        const missing = [...guardedMethods(), ...ALLOWED_ON_MIRROR].filter(
             (name) => typeof database[name] !== 'function'
         );
         expect(
@@ -86,6 +87,8 @@ describe('derived write list', () => {
         // compare against a bio a mirror already stored and miss the change.
         expect(DERIVED_WRITES.has('setUserProfile')).toBe(true);
         expect(mirrorSuppressedMethods().has('getUserProfile')).toBe(false);
+        // Its read is answered on a mirror instead (see the guard tests).
+        expect(guardedMethods().has('getUserProfile')).toBe(true);
     });
 
     it('knows which suppressed inserts their callers expect an entry back from', () => {
@@ -292,5 +295,84 @@ describe('run mode', () => {
 
     it('rejects an unknown mode rather than silently ignoring it', () => {
         expect(() => setHubMode('remote')).toThrow(/unknown vrcx run mode/i);
+    });
+});
+
+describe('the bio diff belongs to the Hub', () => {
+    afterEach(() => {
+        setHubMode(HubMode.STANDALONE);
+        observeHubWrites(null);
+        delete globalThis.$pinia;
+    });
+
+    it("answers a mirror's profile read with the profile it holds, fresh, so its own diff finds nothing", async () => {
+        const guarded = guardDatabase({
+            async getUserProfile() {
+                throw new Error('a mirror must not compare against the Hub database');
+            }
+        });
+        setHubMode(HubMode.MIRROR);
+        const links = [{ url: 'https://example.com' }];
+        globalThis.$pinia = { user: { cachedProfiles: new Map([['usr_a', { bio: 'new bio', bioLinks: links }]]) } };
+
+        const known = await guarded.getUserProfile('usr_a');
+        expect(known.bio).toBe('new bio');
+        expect(known.bioLinks).toBe(links);
+        expect(Date.now() - Date.parse(known.updatedAt)).toBeLessThan(5000);
+
+        // Not fetched yet: still fresh, so upstream's refresh leaves it to the Hub.
+        const unknown = await guarded.getUserProfile('usr_b');
+        expect(unknown).toMatchObject({ userId: 'usr_b', bio: '', bioLinks: [] });
+    });
+
+    it('reads the real profile on the Hub and in standalone', async () => {
+        const guarded = guardDatabase({
+            async getUserProfile(userId) {
+                return { userId, bio: 'stored' };
+            }
+        });
+        await expect(guarded.getUserProfile('usr_a')).resolves.toEqual({ userId: 'usr_a', bio: 'stored' });
+        setHubMode(HubMode.HUB);
+        await expect(guarded.getUserProfile('usr_a')).resolves.toEqual({ userId: 'usr_a', bio: 'stored' });
+    });
+
+    it('passes a bio row the Hub wrote on to the mirrors, once', async () => {
+        let rowId = 0;
+        const written = [];
+        const guarded = guardDatabase({
+            async addBioToDatabase(entry) {
+                written.push(entry);
+                rowId++;
+                return { ...entry, rowId };
+            }
+        });
+        setHubMode(HubMode.HUB);
+        const passedOn = [];
+        observeHubWrites((method, entry) => passedOn.push([method, entry]));
+
+        const entry = { userId: 'usr_dup', bio: 'b', previousBio: 'a', bioLinks: [], previousBioLinks: [] };
+        // Upstream's own refresh and a profile a mirror opened, diffed at once.
+        const [first, second] = await Promise.all([
+            guarded.addBioToDatabase({ ...entry, created_at: '1' }),
+            guarded.addBioToDatabase({ ...entry, created_at: '2' })
+        ]);
+        expect(first).toMatchObject({ rowId: 1 });
+        expect(second).toBeUndefined();
+        expect(written).toHaveLength(1);
+        expect(passedOn).toEqual([['addBioToDatabase', first]]);
+
+        // A different change is its own row.
+        await guarded.addBioToDatabase({ ...entry, bio: 'c', previousBio: 'b' });
+        expect(written).toHaveLength(2);
+    });
+
+    it('still suppresses a mirror bio row', async () => {
+        const guarded = guardDatabase({
+            async addBioToDatabase() {
+                throw new Error('must not run on a mirror');
+            }
+        });
+        setHubMode(HubMode.MIRROR);
+        await expect(guarded.addBioToDatabase({ userId: 'usr_a' })).resolves.toMatchObject({ userId: 'usr_a' });
     });
 });

@@ -134,7 +134,9 @@ function isHubOwned(path) {
         path === 'src/socket-inspect.html' ||
         path.startsWith('src/socketInspect/') ||
         path === 'Dotnet/Cef/SocketInspectForm.cs' ||
-        path === 'Dotnet/AppApi/Cef/SocketInspect.cs'
+        path === 'Dotnet/AppApi/Cef/SocketInspect.cs' ||
+        // The standalone VRChat config.json editor (NativeAOT, FluentWin).
+        path.startsWith('tools/VRChatConfig/')
     );
 }
 
