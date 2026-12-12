@@ -99,6 +99,7 @@ describe('mirror mode', () => {
         globalThis.WebApi = savedGlobals.WebApi;
         friendsLoaded = false;
         delete globalThis.$pinia;
+        delete globalThis.$bridge;
     });
 
     afterAll(async () => {
@@ -252,8 +253,11 @@ describe('mirror mode', () => {
             await hub.server.broadcast('gamelog', ['["b"]']);
             await vi.waitFor(() => expect(hubClientState.stats.bootBuffered).toBeGreaterThanOrEqual(3));
 
+            globalThis.$bridge = {
+                addGameLogEvent: (line) => lines.push(line)
+            };
             globalThis.$pinia = {
-                gameLog: { addGameLogEvent: (line) => lines.push(line) },
+                gameLog: {},
                 vrcx: { ipcEvent: (json) => ipc.push(json) },
                 game: { isGameRunning: false, isSteamVRRunning: false },
                 feed: { addFeedEntry: () => {} },
@@ -267,10 +271,57 @@ describe('mirror mode', () => {
             await vi.waitFor(() => expect(lines).toEqual(['["a"]', '["b"]', '["c"]']));
         });
 
+        it('replays live game log echoes into the real player list without addGameLogEvent on $pinia.gameLog', async () => {
+            // Regression for upstream a6e1b577, which moved addGameLogEvent off
+            // $pinia.gameLog onto $bridge: a real desktop mirror has no
+            // $pinia.gameLog.addGameLogEvent, and still updates the player list.
+            const wasRunning = hub.stores.game.isGameRunning;
+            hub.stores.game.setIsGameRunning(true);
+            // Pre-populate cache so addGameLogEntry does not fire un-awaited
+            // background REST fetches against the dry-run 503 stub.
+            hub.stores.user.cachedUsers.set('usr_alice', { id: 'usr_alice', displayName: 'Alice' });
+            globalThis.$pinia = {
+                gameLog: {},
+                vrcx: { ipcEvent() {} },
+                game: hub.stores.game,
+                feed: { addFeedEntry() {} },
+                notification: { queueFeedNoty() {} }
+            };
+            // Leave globalThis.$bridge unset too, exercising the direct
+            // gameLogCoordinator.addGameLogEvent fallback.
+            delete globalThis.$bridge;
+            const updateWorld = vi
+                .spyOn(hub.stores.instance, 'updateCurrentInstanceWorld')
+                .mockImplementation(() => {});
+            try {
+                const loc = 'local:12345';
+                await hub.server.broadcast('gamelog', [
+                    JSON.stringify(['', '2026-12-12T00:00:00.000Z', 'location', loc, 'Test World']),
+                    JSON.stringify(['', '2026-12-12T00:00:01.000Z', 'player-joined', 'Alice', 'usr_alice'])
+                ]);
+                await vi.waitFor(() => {
+                    expect(hub.stores.location.lastLocation.location).toBe(loc);
+                    expect(hub.stores.location.lastLocation.playerList.get('usr_alice')?.displayName).toBe('Alice');
+                });
+            } finally {
+                updateWorld.mockRestore();
+                hub.stores.user.cachedUsers.delete('usr_alice');
+                hub.stores.game.setIsGameRunning(wasRunning);
+                hub.stores.location.setLastLocation({
+                    date: null,
+                    location: '',
+                    name: '',
+                    playerList: new Map(),
+                    friendList: new Map()
+                });
+            }
+        });
+
         it("records the Hub's game state without applying it to this machine", async () => {
             let applied = 0;
+            globalThis.$bridge = { addGameLogEvent() {} };
             globalThis.$pinia = {
-                gameLog: { addGameLogEvent() {} },
+                gameLog: {},
                 vrcx: { ipcEvent() {} },
                 game: {
                     isGameRunning: false,
@@ -298,8 +349,9 @@ describe('mirror mode', () => {
 
         it('re-announces game state and resyncs after the link comes back', async () => {
             const refreshed = [];
+            globalThis.$bridge = { addGameLogEvent() {} };
             globalThis.$pinia = {
-                gameLog: { addGameLogEvent() {} },
+                gameLog: {},
                 vrcx: { ipcEvent() {} },
                 game: { isGameRunning: true, isSteamVRRunning: false },
                 notification: { refreshNotifications: () => refreshed.push('notifications') },
@@ -342,17 +394,18 @@ describe('mirror mode', () => {
 
         it('replays the lines of one echo one after another, each as an echo', async () => {
             const calls = [];
+            globalThis.$bridge = {
+                // Like addGameLogEvent: what runs after the first await
+                // is outside replayFromHub(), and a line that started
+                // there would be sent up to the Hub again.
+                addGameLogEvent: async (line) => {
+                    calls.push(`${line} start, echo ${isReplayingUplink()}`);
+                    await new Promise((resolve) => setTimeout(resolve, 5));
+                    calls.push(`${line} done`);
+                }
+            };
             globalThis.$pinia = {
-                gameLog: {
-                    // Like addGameLogEvent: what runs after the first await
-                    // is outside replayFromHub(), and a line that started
-                    // there would be sent up to the Hub again.
-                    addGameLogEvent: async (line) => {
-                        calls.push(`${line} start, echo ${isReplayingUplink()}`);
-                        await new Promise((resolve) => setTimeout(resolve, 5));
-                        calls.push(`${line} done`);
-                    }
-                },
+                gameLog: {},
                 vrcx: { ipcEvent() {} },
                 game: { isGameRunning: false, isSteamVRRunning: false },
                 feed: { addFeedEntry: () => {} },
@@ -371,8 +424,9 @@ describe('mirror mode', () => {
 
         it("handles this machine's own lines even when its link dropped before the Hub's echo", async () => {
             const lines = [];
+            globalThis.$bridge = { addGameLogEvent: (line) => lines.push(line) };
             globalThis.$pinia = {
-                gameLog: { addGameLogEvent: (line) => lines.push(line) },
+                gameLog: {},
                 vrcx: { ipcEvent() {} },
                 game: { isGameRunning: true, isSteamVRRunning: false },
                 feed: { addFeedEntry: () => {} },

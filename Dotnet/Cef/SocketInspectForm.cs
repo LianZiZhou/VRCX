@@ -77,7 +77,7 @@ namespace VRCX
                 logger.Error(ex);
             }
 
-            Browser = new ChromiumWebBrowser(Program.LaunchDebug ? "http://localhost:9000/socket-inspect.html" : "file://vrcx/socket-inspect.html")
+            Browser = new ChromiumWebBrowser(Program.LaunchDebug ? "http://localhost:9000/socket-inspect.html" : "vrcx://app/socket-inspect.html")
             {
                 MenuHandler = new CustomMenuHandler(),
                 RequestHandler = new CustomRequestHandler(),

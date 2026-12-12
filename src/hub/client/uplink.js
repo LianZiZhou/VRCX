@@ -18,7 +18,7 @@
  *
  * Where the guard lives matters. Game log lines and game state reach the app
  * by two routes: on Linux the update loop polls for them, on Windows C# calls
- * `$pinia.gameLog.addGameLogEvent` and `$pinia.game.updateIsGameRunning`
+ * `$bridge.addGameLogEvent` and `$bridge.updateIsGameRunning`
  * directly. Both routes converge on the coordinators, so that is where
  * `uplinkGameLogLine` and `uplinkGameState` are called from -- an earlier
  * version hooked only the update loop, and Windows mirrors quietly processed

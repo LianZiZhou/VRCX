@@ -71,17 +71,11 @@ const PLATFORMS = {
 };
 
 /**
- * One project builds every RID, but the SQLite binding still differs by
- * architecture, and that is the one thing that matters here. System.Data.SQLite
- * 1.0.119's native `SQLite.Interop.dll` exists only for x64 (and win-x86);
- * 2.0.3 binds to SourceGear's `e_sqlite3` and so runs on arm64. Publishing
- * 1.0.119 for an arm64 RID builds without complaint and then fails on the Pi
- * with "Unable to load shared library 'SQLite.Interop.dll'" -- which is how
- * this table came to exist.
- *
- * Upstream's `VRCX-Electron.csproj` picks 2.0.3 for linux-arm64 only;
- * `hub-sqlite-arm64.targets` extends that to win-arm64 and osx-arm64, which
- * upstream does not build but the Hub ships.
+ * One project builds every RID, and its SQLite binding differs by RID.
+ * Upstream's `VRCX-Electron.csproj` uses System.Data.SQLite 1.0.119
+ * (`SQLite.Interop.dll`) on linux-x64 only, and 2.0.4 (SourceGear's
+ * `e_sqlite3`) on every other RID (linux-arm64, win-x64, win-arm64, osx-x64,
+ * osx-arm64).
  *
  * @param {string} platform
  * @returns {{ csproj: string, assembly: string, sqlite: string, msbuildPlatform: string }}
@@ -89,16 +83,12 @@ const PLATFORMS = {
 function dotnetProjectFor(platform) {
     const { arm64, windows } = PLATFORMS[platform];
     const project = { csproj: 'VRCX-Electron.csproj', assembly: 'VRCX-Electron' };
-    if (arm64) {
-        const sqlite = windows
-            ? 'e_sqlite3.dll'
-            : platform.startsWith('osx')
-              ? 'libe_sqlite3.dylib'
-              : 'libe_sqlite3.so';
-        return { ...project, sqlite, msbuildPlatform: 'ARM64' };
+    const msbuildPlatform = arm64 ? 'ARM64' : 'x64';
+    if (platform === 'linux-x64') {
+        return { ...project, sqlite: 'SQLite.Interop.dll', msbuildPlatform };
     }
-    // 1.0.119 names its native library the same on every OS.
-    return { ...project, sqlite: 'SQLite.Interop.dll', msbuildPlatform: 'x64' };
+    const sqlite = windows ? 'e_sqlite3.dll' : platform.startsWith('osx') ? 'libe_sqlite3.dylib' : 'libe_sqlite3.so';
+    return { ...project, sqlite, msbuildPlatform };
 }
 
 const VARIANTS = ['full', 'slim'];
@@ -313,7 +303,6 @@ function publishDotnet(platform, destDir) {
             platform,
             // Dotnet/Directory.Build.props refuses AnyCPU.
             `-p:Platform=${project.msbuildPlatform}`,
-            `-p:CustomAfterMicrosoftCommonTargets=${join(__dirname, 'hub-sqlite-arm64.targets')}`,
             // `--self-contained false` is parsed as a flag plus a stray project
             // argument by the CLI; the MSBuild property form is unambiguous.
             '-p:SelfContained=false',

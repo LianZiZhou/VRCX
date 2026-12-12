@@ -83,8 +83,6 @@ export default defineConfig(({ mode }) => {
                 // The real module resolves locale JSON by URL and fetches it,
                 // which throws in Node and would leave every t() returning its key.
                 { find: /^(?:\.\.\/)+localization$/, replacement: resolve(shims, 'localization.js') },
-                // Builds its timer worker with new Worker(URL.createObjectURL(...)).
-                { find: 'worker-timers', replacement: resolve(shims, 'worker-timers.js') },
                 // Builds the activity worker with new Worker(...), which Node lacks.
                 {
                     find: /^(?:\.\.\/)+workers\/activityWorkerRunner(?:\.js)?$/,

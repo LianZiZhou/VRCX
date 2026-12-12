@@ -17,8 +17,6 @@
  * module scope, so this module never imports it back.
  */
 
-import * as workerTimers from 'worker-timers';
-
 import { recordSocketMessage, SocketChannel } from '../client/socketInspector.js';
 import { watchState } from '../../services/watchState.js';
 
@@ -151,14 +149,12 @@ let lastReconnectAt = -Infinity;
  * reconnect at a time now (a Chromium socket error closes twice), doubling
  * while sockets keep closing soon after the last reconnect.
  *
- * Worker timers, like the fixed retry it replaces: a hidden desktop window
- * throttles plain timers to once a minute.
+ * Plain timers, matching upstream's removal of worker-timers (d08c9ba5).
  *
  * @param {() => void} init - `initWebsocket`
  * @param {() => boolean} noSocket - whether nothing has opened another socket meanwhile
  */
 export function retryPipelineReconnect(init, noSocket) {
-    // Not a truthiness test: a worker timer's id can be 0.
     if (reconnectTimer !== null) {
         return;
     }
@@ -167,13 +163,14 @@ export function retryPipelineReconnect(init, noSocket) {
     }
     const delay = reconnectDelay;
     reconnectDelay = Math.min(reconnectDelay * 2, INIT_RETRY_MAX_MS);
-    reconnectTimer = workerTimers.setTimeout(() => {
+    reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
         if (watchState.isLoggedIn && watchState.isFriendsLoaded && noSocket()) {
             lastReconnectAt = Date.now();
             init();
         }
     }, delay);
+    reconnectTimer.unref?.();
 }
 
 /**

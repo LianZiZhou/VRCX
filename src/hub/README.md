@@ -99,10 +99,8 @@ at the bundled copy.
 
 One machine cross-builds all six platforms, so `package-hub.js` verifies what
 it cannot run: the right native SQLite for the RID (and its architecture, read
-from the file header -- System.Data.SQLite 1.0.119 has no arm64 native library,
-so the arm64 zips are published with 2.0.3; upstream's csproj does that for
-linux-arm64 and `build-scripts/hub-sqlite-arm64.targets` for win-arm64 and
-osx-arm64), the generated interop shim,
+from the file header -- upstream's csproj uses System.Data.SQLite 1.0.119 on
+linux-x64 and 2.0.4 on every other RID), the generated interop shim,
 the other five platforms' native hosts pruned, the bundled Node's ELF/Mach-O/PE
 header matching the target architecture, and -- by reading the finished zip
 back -- `start-hub.sh` keeping its executable bit.
@@ -281,7 +279,7 @@ client, and acknowledges it to the sender once it is handled, which is when
 the sender handles its own copy. That way there is one writer and one code
 path, and a sender whose link dropped before the echo does not lose it. The
 uplink hooks sit in the coordinators, because on Windows the C# side calls
-`$pinia.gameLog.addGameLogEvent` directly rather than going through the update
+`$bridge.addGameLogEvent` directly rather than going through the update
 loop. While the link is down, what a client collects is queued (bounded) and
 sent, in order, when the link is back. What went out on a link that then died
 is kept until the Hub acknowledges it and sent again; the Hub drops what it

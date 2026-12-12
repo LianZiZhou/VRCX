@@ -131,6 +131,8 @@ let wsState = null;
 
 /** @type {((entries: object[]) => Promise<void>) | null} */
 let replayBacklog = null;
+/** @type {((json: string) => Promise<void> | void) | null} */
+let replayGameLogEvent = null;
 
 /**
  * Echoes of game log lines, backlogs and Photon events are replayed one batch
@@ -226,6 +228,7 @@ async function loadUpstreamHooks() {
         import('../../coordinators/gameLogCoordinator.js')
     ]);
     wsState = websocket.wsState;
+    replayGameLogEvent = coordinator.addGameLogEvent;
     replayBacklog = (entries) =>
         replayGameLogBacklog(entries, (gameLog, location) =>
             replayFromHub(() => coordinator.addGameLogEntry(gameLog, location))
@@ -353,7 +356,8 @@ function storesReady() {
     const stores = globalThis.$pinia;
     return (
         Boolean(stores?.gameLog && stores?.vrcx && stores?.game && stores?.feed && stores?.notification) &&
-        replayBacklog !== null
+        replayBacklog !== null &&
+        replayGameLogEvent !== null
     );
 }
 
@@ -585,13 +589,16 @@ function replayEcho(event, data) {
     stats[event] = (stats[event] ?? 0) + 1;
     try {
         switch (event) {
-            case EventType.GAMELOG:
-                // Each line inside its own replayFromHub(): it only covers the
-                // part of a handler that runs before its first await.
-                inEchoOrder(event, () =>
-                    replayGameLogLines(data, (line) => replayFromHub(() => stores.gameLog.addGameLogEvent(line)))
-                );
+            case EventType.GAMELOG: {
+                // Upstream a6e1b577 moved addGameLogEvent off $pinia.gameLog
+                // onto $bridge; prefer $bridge when present, else call the
+                // coordinator directly. Each line runs in its own
+                // replayFromHub(): it only covers what runs before the first
+                // await.
+                const handleLine = globalThis.$bridge?.addGameLogEvent ?? replayGameLogEvent;
+                inEchoOrder(event, () => replayGameLogLines(data, (line) => replayFromHub(() => handleLine(line))));
                 break;
+            }
 
             case EventType.GAMELOG_BACKLOG:
                 inEchoOrder(event, () => replayBacklog?.(Array.isArray(data) ? data : []));

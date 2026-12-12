@@ -82,14 +82,6 @@ describe('headless Hub boot', () => {
         expect(i18n.global.t(key)).toBe('Saved Accounts');
     });
 
-    it('runs on plain Node timers, not worker-timers', async () => {
-        const timers = await import('../shims/worker-timers.js');
-        await new Promise((resolve) => timers.setTimeout(resolve, 1));
-        const handle = timers.setInterval(() => {}, 1000);
-        timers.clearInterval(handle);
-        expect(typeof timers.setTimeout).toBe('function');
-    });
-
     it('refuses activity worker tasks rather than reaching for a Worker', async () => {
         // The specifier `stores/activity.js` uses, give or take the depth.
         const { runActivityWorkerTask } = await import('../../workers/activityWorkerRunner.js');
